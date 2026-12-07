@@ -61,11 +61,17 @@
 
 ## Testing, Verification & Quality Gates
 
-- **Current state:** No automated test suite or CI pipeline exists yet; verification is currently
-  manual in Telegram against a running bot instance.
-- **Agreed target gates (tracked in [backlog.md](../../../../backlog.md)):**
-  - Add `pytest` automated tests covering deterministic logic (formatting/splitting, balance &
-    config parsing, SQLite operations, future link/subtitle parsing) with external APIs mocked.
-  - Add CI pipeline to run automated tests and checks on `dev` and `main` merges.
-- **Security gates:** Keep `.env` and `data/bot.db` out of Git ([.gitignore](../../../../.gitignore));
-  never log API tokens or secrets.
+- **Automated tests:** `pytest` suite under [tests/](../../../../tests/) configured via
+  [pyproject.toml](../../../../pyproject.toml) and
+  [requirements-dev.txt](../../../../requirements-dev.txt). Covers deterministic contracts for
+  config loading, SQLite schema/migrations/stats/balance (real temp SQLite), audio format/duration
+  helpers, AssemblyAI REST client & rendering/splitting (HTTP-boundary mocks), OpenRouter fallback/
+  verbatim guards/discovery/balance (HTTP-boundary mocks), and online SQLite backup/pruning/restore.
+- **CI:** GitHub Actions workflow [.github/workflows/ci.yml](../../../../.github/workflows/ci.yml)
+  runs `pytest -v` on Python 3.11 for pushes and pull requests targeting `dev` and `main`
+  (`contents: read`, 10-minute job timeout).
+- **Manual verification:** Live Telegram handler flows, `ffmpeg`/`ffprobe` media extraction, and
+  end-to-end cloud API calls are verified manually in Telegram against a running bot instance.
+- **Security gates:** Keep `.env`, `.env.*` (except `.env.example`), `data/bot.db` (plus `-wal`,
+  `-shm`, `-journal` sidecars), and `backups/` out of Git ([.gitignore](../../../../.gitignore))
+  and Docker images ([.dockerignore](../../../../.dockerignore)); never log API tokens or secrets.

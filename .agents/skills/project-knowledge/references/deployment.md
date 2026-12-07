@@ -6,7 +6,8 @@
   Compose ([Dockerfile](../../../../Dockerfile),
   [docker-compose.yml](../../../../docker-compose.yml)).
 - **Container:** `voicetotext-bot` (`restart: unless-stopped`, `network_mode: host`,
-  `TZ=Europe/Moscow`).
+  `TZ=Europe/Moscow`). Build context excludes secrets, DB files, backups, and tests via
+  [.dockerignore](../../../../.dockerignore).
 - **Mounts:** `./bot:/app/bot` (source code) and `./data:/app/data` (persistent SQLite `bot.db`).
 - **Networking:** No special VPN or proxy workarounds are currently required.
 
@@ -41,8 +42,16 @@ Runtime configuration is loaded from `.env` (see [.env.example](../../../../.env
 
 ## Backups & Recovery
 
-- **Current state:** No automated backup exists for `data/bot.db`.
-- **Agreed requirement:** Automated periodic backups of `data/bot.db` must be configured (tracked in
-  [backlog.md](../../../../backlog.md)).
-- **Recovery:** Stop the container, restore `data/bot.db` into `./data/`, and restart
-  `voicetotext-bot`.
+- **Backup mechanism:** Stdlib Python script [scripts/backup_db.py](../../../../scripts/backup_db.py)
+  takes a crash-safe online snapshot via `sqlite3.Connection.backup()`, converts the snapshot to
+  self-contained `DELETE` journal mode, verifies `PRAGMA integrity_check`, atomically moves it into
+  `./backups/` (anchored to repository root), and prunes older managed backups keeping the 14 most
+  recent copies by default (`--keep 14`).
+- **Scheduling:** Intended to run daily via host `cron` on the home machine (e.g.
+  `0 3 * * * /usr/bin/python3 /path/to/Voice-To-Text/scripts/backup_db.py`). Because the container
+  currently runs as `root`, ensure the cron/restore operator has read/write permissions on `./data`
+  (hardening the container to non-root is tracked in [backlog.md](../../../../backlog.md)).
+- **Recovery:** Stop `voicetotext-bot`, run
+  `python3 scripts/backup_db.py --restore backups/<backup_file>.db` (which verifies integrity,
+  replaces `data/bot.db` atomically, and removes stale `-wal`/`-shm`/`-journal` sidecars), then
+  restart `voicetotext-bot`.
