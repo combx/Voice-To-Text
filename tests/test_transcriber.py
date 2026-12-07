@@ -1,0 +1,197 @@
+"""Unit tests for transcription rendering, message splitting, and AssemblyAI REST client."""
+
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+import bot.services.transcriber as transcriber
+from bot.services.transcriber import (
+    TranscriptionResult,
+    Utterance,
+    format_transcription,
+    split_message,
+    transcribe_audio,
+)
+
+
+def test_split_message_keeps_short_text_intact():
+    text = "Short message"
+    assert split_message(text, max_len=100) == [text]
+
+
+def test_split_message_splits_on_newline_boundaries():
+    text = "line1\nline2\nline3\nline4"
+    parts = split_message(text, max_len=12)
+    assert parts == ["line1\nline2", "line3\nline4"]
+    assert all(len(part) <= 12 for part in parts)
+
+
+def test_split_message_hard_splits_long_line_without_newlines():
+    text = "a" * 25
+    parts = split_message(text, max_len=10)
+    assert parts == ["a" * 10, "a" * 10, "a" * 5]
+
+
+def test_format_transcription_prefers_llm_text_and_localizes_russian():
+    result = TranscriptionResult(
+        text="raw fallback",
+        language="ru",
+        speakers_count=2,
+    )
+    output = format_transcription(
+        result,
+        file_name="call.ogg",
+        duration_str="1:20",
+        llm_text="Отформатированный текст",
+        llm_model="openai/gpt-4o-mini:free",
+    )
+
+    assert "📝 Расшифровка аудио" in output
+    assert "📁 Файл: call.ogg" in output
+    assert "🌐 Язык: Русский" in output
+    assert "🤖 Формат: gpt-4o-mini" in output
+    assert "Отформатированный текст" in output
+    assert "raw fallback" not in output
+
+
+def test_format_transcription_renders_diarized_utterances_and_falls_back_to_en_ui():
+    result = TranscriptionResult(
+        text="raw text",
+        utterances=[
+            Utterance(speaker="A", text="Hallo!", start_ms=5000, end_ms=7000),
+            Utterance(speaker="B", text="Guten Tag.", start_ms=65000, end_ms=68000),
+        ],
+        language="de",
+        speakers_count=2,
+    )
+    output = format_transcription(result, file_name="clip.mp3", duration_str="1:08", llm_model="none")
+
+    assert "📝 Transcription" in output
+    assert "🌐 Language: Deutsch" in output
+    assert "🤖 Model:" not in output
+    assert "🔵 Speaker 1 [00:05]\nHallo!" in output
+    assert "🟢 Speaker 2 [01:05]\nGuten Tag." in output
+
+
+def _fake_http_response(status_code: int = 200, json_data: dict | None = None, text: str = ""):
+    return SimpleNamespace(
+        status_code=status_code,
+        text=text,
+        json=lambda: json_data if json_data is not None else {},
+    )
+
+
+async def test_transcribe_audio_requires_api_key(monkeypatch, tmp_path):
+    monkeypatch.setenv("BOT_TOKEN", "tok")
+    monkeypatch.setenv("ADMIN_ID", "1")
+    monkeypatch.delenv("ASSEMBLYAI_API_KEY", raising=False)
+
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"RIFF")
+
+    with pytest.raises(RuntimeError, match="ASSEMBLYAI_API_KEY"):
+        await transcribe_audio(str(wav))
+
+
+async def test_transcribe_audio_retries_upload_polls_and_maps_utterances(monkeypatch, tmp_path):
+    monkeypatch.setenv("BOT_TOKEN", "tok")
+    monkeypatch.setenv("ADMIN_ID", "1")
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "aai-test-key")
+    monkeypatch.setattr(transcriber.time, "sleep", lambda _: None)
+
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"RIFF-audio-bytes")
+
+    upload_attempts = 0
+    transcript_payload = {}
+    poll_statuses = iter(["queued", "processing", "completed"])
+
+    def fake_post(self, url, headers=None, content=None, json=None):
+        nonlocal upload_attempts
+        if url.endswith("/upload"):
+            upload_attempts += 1
+            if upload_attempts == 1:
+                raise httpx.ConnectError("transient drop")
+            assert content == b"RIFF-audio-bytes"
+            return _fake_http_response(200, {"upload_url": "https://cdn.aai/audio.wav"})
+        if url.endswith("/transcript"):
+            transcript_payload.update(json)
+            return _fake_http_response(200, {"id": "tr-123"})
+        raise AssertionError(f"Unexpected POST URL: {url}")
+
+    def fake_get(self, url, headers=None):
+        assert url.endswith("/transcript/tr-123")
+        status = next(poll_statuses)
+        if status != "completed":
+            return _fake_http_response(200, {"status": status})
+        return _fake_http_response(
+            200,
+            {
+                "status": "completed",
+                "text": "Hi there. Hello back.",
+                "language_code": "en",
+                "confidence": 0.96,
+                "utterances": [
+                    {"speaker": "A", "text": "Hi there.", "start": 0, "end": 1000},
+                    {"speaker": "B", "text": "Hello back.", "start": 1200, "end": 2500},
+                    {"speaker": "A", "text": "Great.", "start": 2600, "end": 3000},
+                ],
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+    res = await transcribe_audio(str(wav))
+
+    assert upload_attempts == 2
+    assert transcript_payload == {
+        "audio_url": "https://cdn.aai/audio.wav",
+        "speech_models": ["universal-2"],
+        "speaker_labels": True,
+        "language_detection": True,
+    }
+    assert res.language == "en"
+    assert res.speakers_count == 2
+    assert len(res.utterances) == 3
+    assert res.utterances[1].speaker == "B"
+
+
+async def test_transcribe_audio_propagates_upload_exhaustion_and_error_status(monkeypatch, tmp_path):
+    monkeypatch.setenv("BOT_TOKEN", "tok")
+    monkeypatch.setenv("ADMIN_ID", "1")
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "aai-test-key")
+    monkeypatch.setattr(transcriber.time, "sleep", lambda _: None)
+
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"RIFF")
+
+    def always_fail_upload(self, url, **kwargs):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(httpx.Client, "post", always_fail_upload)
+    with pytest.raises(RuntimeError, match="после 3 попыток"):
+        await transcribe_audio(str(wav))
+
+    def ok_post(self, url, **kwargs):
+        if url.endswith("/upload"):
+            return _fake_http_response(200, {"upload_url": "https://cdn.aai/audio.wav"})
+        return _fake_http_response(200, {"id": "tr-err"})
+
+    def err_poll(self, url, **kwargs):
+        return _fake_http_response(200, {"status": "error", "error": "Unsupported audio"})
+
+    monkeypatch.setattr(httpx.Client, "post", ok_post)
+    monkeypatch.setattr(httpx.Client, "get", err_poll)
+
+    with pytest.raises(RuntimeError, match="Unsupported audio"):
+        await transcribe_audio(str(wav))
+
+
+def test_poll_transcript_raises_on_max_wait_timeout(monkeypatch):
+    ticks = iter([0.0, 100.0])
+    monkeypatch.setattr(transcriber.time, "monotonic", lambda: next(ticks))
+
+    with pytest.raises(RuntimeError, match="не завершилась"):
+        transcriber._sync_poll_transcript("aai-key", "tr-slow", max_wait_seconds=60)
