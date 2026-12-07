@@ -1,0 +1,103 @@
+# Architecture
+
+## Tech Stack & Rationale
+
+- **Runtime:** Python 3.11 (`python:3.11-slim` in [Dockerfile](../../../../Dockerfile)).
+- **Telegram framework:** `aiogram>=3.4.0` with `aiohttp>=3.9.0` (long polling, 300s session timeout
+  for media downloads; see [bot/main.py](../../../../bot/main.py)).
+- **HTTP client:** `httpx[http2]>=0.27.0` for AssemblyAI and OpenRouter REST calls.
+- **Media processing:** System `ffmpeg` and `ffprobe` invoked via `asyncio.create_subprocess_exec`
+  (no `pydub` dependency; see [bot/services/audio.py](../../../../bot/services/audio.py)).
+- **STT & diarization:** AssemblyAI REST API v2 (`universal-2`, `speaker_labels`,
+  `language_detection`; see [bot/services/transcriber.py](../../../../bot/services/transcriber.py)).
+- **LLM formatting & translation:** OpenRouter API v1 (`paid` fast models with fallback to
+  configured and dynamically discovered `:free` models with context ≥16K; see
+  [bot/services/formatter.py](../../../../bot/services/formatter.py)).
+- **Database:** Local SQLite via `aiosqlite>=0.19.0` ([bot/database/db.py](../../../../bot/database/db.py)).
+- **Configuration & deployment:** `python-dotenv`, Docker & Docker Compose
+  ([docker-compose.yml](../../../../docker-compose.yml)).
+
+**Rationale:** Offloading STT and LLM work to cloud APIs keeps home-server CPU/RAM load minimal
+(only bot polling and FFmpeg audio extraction run locally) while providing strong speaker
+diarization out of the box.
+
+## Project Structure & Components
+
+- [bot/main.py](../../../../bot/main.py) — Entrypoint: loads config, configures stdout logging,
+  initializes SQLite, wires `start`, `admin`, and `media` routers, starts polling.
+- [bot/config.py](../../../../bot/config.py) — Loads environment variables into typed config
+  dataclasses and defines fallback `DEFAULT_MODELS`.
+- [bot/database/db.py](../../../../bot/database/db.py) — Async SQLite wrapper singleton, schema
+  initialization and inline auto-migrations, usage stats, and local AssemblyAI balance estimation.
+- [bot/handlers/start.py](../../../../bot/handlers/start.py) — `/start`, access-request and
+  admin approve/reject callbacks, and `/llmode` user toggle.
+- [bot/handlers/admin.py](../../../../bot/handlers/admin.py) — Admin-only filter and commands
+  (`/users`, `/approve`, `/revoke`, `/stats`).
+- [bot/handlers/media.py](../../../../bot/handlers/media.py) — Handlers for voice, video notes,
+  video, audio, and documents; processing pipeline, 30s heartbeat, `.txt` export, and
+  `translate_{id}` callback.
+- [bot/services/auth.py](../../../../bot/services/auth.py) — Authorization check for media intake.
+- [bot/services/audio.py](../../../../bot/services/audio.py) — Supported extensions, `ffprobe`
+  duration probing, FFmpeg 16 kHz mono WAV extraction, and temp-file cleanup.
+- [bot/services/transcriber.py](../../../../bot/services/transcriber.py) — AssemblyAI upload,
+  transcript submission, polling, Telegram header/body rendering, message splitting, and RU/EN
+  localization strings.
+- [bot/services/formatter.py](../../../../bot/services/formatter.py) — OpenRouter verbatim
+  formatting, summary placement, Russian translation, free-model discovery, and live `/v1/credits`
+  balance fetch.
+
+## External Integrations
+
+| Service / Tool | Purpose | Key Contract |
+|---|---|---|
+| Telegram Bot API | Polling updates, media downloads, replies, inline buttons | 20 MB standard download limit; 4096-char message limit |
+| AssemblyAI API v2 | Audio upload, `universal-2` STT, diarization, language detection | Async job polling up to 30 min; up to 5 concurrent free-tier jobs |
+| OpenRouter API v1 | Verbatim formatting, summary, Russian translation, `/credits`, `/models` | Paid-first or free-only model chain; 60s/model, 90s total timeout |
+| `ffmpeg` / `ffprobe` | Media duration check and audio extraction | Outputs 16 kHz mono 16-bit PCM WAV |
+
+## Data Flow
+
+1. Approved user sends voice, video note, audio, video, or supported document in Telegram.
+2. Bot validates file format and `MAX_FILE_SIZE`, downloads file to system temp dir (`voicetotext/`).
+3. `ffprobe` checks duration against `MAX_AUDIO_DURATION`; local SQLite stats check estimated
+   AssemblyAI balance before spending credits.
+4. `ffmpeg` extracts 16 kHz mono WAV; a `processing` record is created in `transcriptions`.
+5. Audio is uploaded to AssemblyAI and polled (with 30s Telegram heartbeat messages) until completed;
+   `transcriptions` is updated with detected language, speaker count, and `raw_text`.
+6. OpenRouter formats `raw_text` verbatim with a summary (gracefully falling back to raw text on
+   error or timeout).
+7. Bot sends chunked Telegram messages (≤4096 chars), attaches a Russian translation button when
+   detected language is not `ru`, and sends a `.txt` document if formatted output exceeds 4000 chars.
+8. Optional `translate_{id}` callback reads `raw_text` from SQLite and sends an LLM Russian
+   translation.
+9. Temporary media, WAV, and `.txt` files are removed in `finally` blocks.
+
+## Data Model
+
+SQLite file: `data/bot.db` (mounted persistently via `./data:/app/data`).
+
+- **`users`**: `user_id` (PK), `username`, `full_name`, `status` (`pending` | `approved` |
+  `rejected`), `llm_mode` (`paid` | `free`, default `paid`), `created_at`.
+- **`transcriptions`**: `id` (PK), `user_id` (FK → `users.user_id`), `file_name`, `file_type`,
+  `duration_seconds`, `language`, `speakers_count`, `status` (`processing` | `completed` |
+  `failed`), `created_at`, `completed_at`, `raw_text`. Indexed on `status`.
+
+**Schema evolution:** No DB engine migration is planned. Incremental column additions use
+idempotent `ALTER TABLE` statements inside `Database.init()` on startup.
+
+## Constraints & Sensitive-Data Boundaries
+
+- **Limits:** `MAX_FILE_SIZE` defaults to 20 MB; `MAX_AUDIO_DURATION` defaults to 2 hours (7200s);
+  AssemblyAI poll cap is 30 min; OpenRouter chain cap is 90s total (60s per model).
+- **Quotas:** No per-user quota or restriction on `paid` LLM mode (trusted private user base);
+  AssemblyAI spending is guarded by the local estimated balance pre-check.
+- **Secrets:** `BOT_TOKEN`, `ADMIN_ID`, `ASSEMBLYAI_API_KEY`, and `OPENROUTER_API_KEY` live strictly
+  in local `.env` (git-ignored) and must never be committed or logged.
+- **User media & retention:** Audio leaves the host to AssemblyAI and transcript text leaves the
+  host to OpenRouter. Temporary audio files are deleted immediately after processing. Agreed local
+  retention policy for stored transcript text (`raw_text` in `data/bot.db`) is **6 months**
+  (automated cleanup is not yet implemented and is tracked in [backlog.md](../../../../backlog.md)).
+  Cleanup must clear `raw_text` rather than deleting `transcriptions` rows, because `/stats` and
+  the local AssemblyAI balance guard sum `duration_seconds` across completed rows
+  ([bot/database/db.py](../../../../bot/database/db.py)); deleting rows requires storing cumulative
+  completed duration separately first.

@@ -1,0 +1,328 @@
+# Project Knowledge interview state
+# Status: pending -> partial -> complete; use not_applicable with a reason in value.
+# Scoring: detailed 80-95, brief 50-70, vague 20-40, absent 0.
+
+interview_metadata:
+  started: "2026-12-07T06:35:06Z"
+  last_updated: "2026-12-07T08:18:19Z"
+  status: "completed" # not_started | in_progress | completed
+  current_question_num: 11
+
+conversation_history:
+  - question_numbers: [0]
+    timestamp: "2026-12-07T06:44:27Z"
+    topics:
+      - project_identity
+      - purpose_and_problem
+      - audience_and_use_cases
+      - capabilities
+      - priorities_and_mvp
+      - post_launch_ideas
+    agent_questions:
+      - "Опишите проект своими словами: для кого он сделан и какие реальные задачи сейчас решает; в каком он сейчас статусе; какие планы и приоритеты по развитию дальше."
+    user_answer: |
+      Данный проект был разработан для себя т.к. очень часто присылают голосовые сообщения или записи созвонов и слушать времени нет, а вот прочитать можно было бы, очень спасает формат с саммари когда сообщение длинное и нужно понять суть, про что оно. Часто бывает так что ты находишься на встрече, а тебе прислали голосовое и ты не можешь его послушать, поэтому расшифровка с саммори очень помогает.
+      Это личный пет проект плюс несколько колег так же пользуются им.
+      Дальше хотелось бы добавить возможность пересылать записи звонков например с ютуба(или других сервисов или напрямую видео) и проект выкачивал субтитры от ютуба и делал саммари или предлагал расшифровку аудио с последующей обработкой.
+      Хотелось бы чтобы этим приятно и удобно можно было пользоваться.
+    summary: "Personal pet project (also used by several colleagues) to turn voice messages and call recordings into readable transcripts with summaries, especially when unable to listen (e.g. during meetings). Next goal: support video links (YouTube/other services or direct video) to extract subtitles for summary or offer full audio transcription, while keeping UX pleasant and convenient."
+  - question_numbers: [1, 2, 3, 4]
+    timestamp: "2026-12-07T06:58:30Z"
+    topics:
+      - scope_boundaries
+      - priorities_and_mvp
+      - development_approach
+      - post_launch_ideas
+    agent_questions:
+      - "Что точно НЕ входит в проект (Out of Scope): публичный запуск/монетизация, веб-интерфейс, локальный Whisper, обход лимита Telegram 20 МБ?"
+      - "Почему раньше убрали YouTube-интеграцию (4dea085), и какие источники ссылок нужны сейчас — только YouTube или ещё Google Drive/Zoom/Rutube/прямые ссылки?"
+      - "Что из старых идей в CONCEPT.md актуально, а что отбросить? Какой порядок приоритетов после текущего MVP?"
+      - "Удобно ли развивать поэтапно через user-spec-planning и хранить отложенные идеи в backlog.md?"
+    user_answer: |
+      1. обход лимита может понадобиться, остальное исключаем.
+      2. прямо сейчас ютуб, но гугл драйв и другие перечисленные так же могут понадобиться, убрали его т.к. не удалось разобраться с куки файлами.
+      3. их нужно добавить в беклоб для последующей проработке.
+      4. удобно.
+    summary: "Out of scope: public SaaS/monetization, web UI, self-hosted local STT (Whisper); bypassing Telegram's 20 MB limit stays in scope as a possible future need. Immediate next priority is YouTube link support (previously removed in 4dea085 due to cookies handling issues); Google Drive, Zoom, Rutube, and direct links may follow later. All CONCEPT.md v2/v3 ideas go into backlog.md. Development proceeds iteratively feature-by-feature via user-spec-planning."
+  - question_numbers: []
+    timestamp: "2026-12-07T07:05:09Z"
+    topics:
+      - cycle1_checkpoint
+    agent_questions:
+      - "Чекпоинт Цикла 1: Всё верно, или нужно что-то скорректировать перед переходом к Циклу 2?"
+    user_answer: "все верно идем дальше"
+    summary: "User approved Cycle 1 Project Definition checkpoint without changes."
+  - question_numbers: [5, 6, 7]
+    timestamp: "2026-12-07T07:40:47Z"
+    topics:
+      - constraints_and_sensitive_data
+      - project_type_and_artifacts
+      - stack_and_rationale
+    agent_questions:
+      - "Есть ли требования по приватности или сроку хранения расшифровок (raw_text в SQLite)?"
+      - "Есть ли ограничения по бюджету API / платному режиму, железу сервера или сети/прокси?"
+      - "Считаем CONCEPT.md историческим драфтом, а Project Knowledge основной документацией архитектуры?"
+    user_answer: |
+      1. срок локального хранения будет 6 месяцев.
+      2. нет, сейчас для пользователей нет ограничения для платного режима.
+      3. да, делай Project Knowledge как основной сейчас
+    summary: "Local transcription retention policy is 6 months (note: automatic cleanup not yet implemented in code). No per-user quota/limit on paid LLM mode. Project Knowledge will serve as the authoritative architecture documentation while CONCEPT.md remains a historical initial draft."
+  - question_numbers: []
+    timestamp: "2026-12-07T07:42:58Z"
+    topics:
+      - cycle2_checkpoint
+    agent_questions:
+      - "Чекпоинт Цикла 2: Архитектура и ограничения описаны точно, переходим к Циклу 3?"
+    user_answer: "да, переходи"
+    summary: "User approved Cycle 2 Architecture and Technical Decisions checkpoint."
+  - question_numbers: [8, 9, 10, 11]
+    timestamp: "2026-12-07T07:50:18Z"
+    topics:
+      - patterns_and_workflow
+      - deployment_and_operations
+      - ux_design_accessibility
+      - migration
+      - domain_areas
+    agent_questions:
+      - "Git-воркфлоу и тестирование: оставить main или завести dev + main; нужны ли pytest и CI?"
+      - "Деплой, сервер и эксплуатация: где крутится бот, как выкладывать/откатывать, есть ли нюансы сети/VPN, бэкапы SQLite и мониторинг?"
+      - "UX и удобство в Telegram: оставлять текущие статусы/формат или зафиксировать изменения?"
+      - "Миграции БД: планируется ли переезд с SQLite или текущего inline ALTER TABLE достаточно?"
+    user_answer: |
+      1. заведи дополнительно dev, так же нужны автотесты и CI.
+      2. бот крутится на домашней машине, обновления нужно выкладывать по нормальным правилам sdd. ньюансов по сети и впн нет. если ссейчас нет бекапов, их надо сделать.
+      3. пока оставляем как есть.
+      4. не планируется.
+    summary: "Agreed workflow: add dev branch alongside main, plus automated tests and CI (to be set up as follow-up work). Deployment: home machine via Docker Compose, no network/VPN quirks, SDD release flow, automated SQLite backups needed (not yet implemented). Telegram UX stays as currently implemented. No DB/platform migration planned; SQLite with inline ALTER TABLE remains."
+  - question_numbers: []
+    timestamp: "2026-12-07T07:55:39Z"
+    topics:
+      - cycle3_checkpoint
+      - topology_choice
+    agent_questions:
+      - "Подтвердите итоговую сводку (Чекпоинт Цикла 3) и предложенную Standard-структуру Project Knowledge + AGENTS.md + backlog.md."
+    user_answer: "да, утверждаю, работаем"
+    summary: "User approved the complete Cycle 3 final summary and the proposed Standard Project Knowledge topology (SKILL.md + project.md, architecture.md, patterns.md, deployment.md) alongside AGENTS.md and backlog.md."
+  - question_numbers: []
+    timestamp: "2026-12-07T07:57:31Z"
+    topics:
+      - documentation_draft_approval
+    agent_questions:
+      - "Если предложенный контент всех 7 файлов устраивает — подтвердите, и я запишу их и прогоню documentation-reviewer."
+    user_answer: "да, подтверждаю, работаем"
+    summary: "User approved exact proposed content of all 7 documentation files for writing and documentation-reviewer verification."
+  - question_numbers: []
+    timestamp: "2026-12-07T08:11:12Z"
+    topics:
+      - documentation_review_corrections
+      - constraints_and_sensitive_data
+      - patterns_and_workflow
+    agent_questions:
+      - "Применить правки по пунктам 2 и 3, и выбрать Вариант A (создать локальную ветку dev от main) по пункту 1?"
+    user_answer: "делай как у тебя написано Рекомендовано"
+    summary: "User approved all three recommended fixes from documentation-reviewer: create local dev branch from main, scope 6-month retention cleanup to clearing raw_text (preserving transcriptions rows for AssemblyAI balance/stats), and correct rejected-user reinstatement wording in patterns.md."
+  - question_numbers: []
+    timestamp: "2026-12-07T08:18:19Z"
+    topics:
+      - final_documentation_approval
+    agent_questions:
+      - "Если документация вас полностью устраивает — подтвердите, и я переведу interview.yml в статус completed и сделаю коммит на ветке dev."
+    user_answer: "устраивает, двигаем дальше"
+    summary: "User gave final approval of the clean-reviewed Project Knowledge documentation and authorized finalizing interview status and committing on dev."
+
+decisions:
+  - topic: final_documentation_approval
+    chosen: "Approved initial Project Knowledge, AGENTS.md, and backlog.md after clean documentation-reviewer round 2; marked interview completed and committed on dev."
+    rejected: "None"
+    rationale: "All findings resolved and verified clean."
+  - topic: documentation_review_corrections
+    chosen: "Created local dev branch from main; scoped 6-month retention cleanup to clearing raw_text (noting transcriptions rows are required for local AssemblyAI balance and /stats); corrected rejected-user flow in patterns.md to admin reinstatement via /approve <user_id>."
+    rejected: "Leaving dev uncreated, deleting transcriptions rows on 6-month cleanup, or claiming /start re-request button exists for rejected users."
+    rationale: "Addresses all three evidence-backed findings from documentation-reviewer."
+  - topic: cycle3_checkpoint
+    chosen: "Approved complete project understanding across all 3 cycles."
+    rejected: "None"
+    rationale: "Confirmed by user before drafting documentation."
+  - topic: topology_choice
+    chosen: "Standard 4-file Project Knowledge (.agents/skills/project-knowledge/SKILL.md + references/{project,architecture,patterns,deployment}.md) + root AGENTS.md + root backlog.md; no separate ux-guidelines.md."
+    rejected: "Compact single-file layout or Domain-Extended layout with ux-guidelines.md."
+    rationale: "Matches the four natural context boundaries of a compact Python bot without splitting a thin Telegram UX section into an extra file."
+  - topic: patterns_and_workflow
+    chosen: "Two-branch Git workflow (main for production, dev for active development) plus automated tests (pytest) and CI pipeline."
+    rejected: "Single main branch without tests or CI."
+    rationale: "User wants proper SDD discipline with isolated development branch and automated quality checks."
+  - topic: deployment_and_operations
+    chosen: "Home machine Docker Compose deployment following SDD release rules; automated SQLite (data/bot.db) backups required as planned infrastructure work; no VPN/network special workarounds."
+    rejected: "Ad-hoc unbacked production SQLite."
+    rationale: "Bot runs on a home machine with persistent SQLite data that currently lacks backups."
+  - topic: ux_design_accessibility
+    chosen: "Preserve current Telegram UX (Russian-first UI, per-stage status + 30s heartbeat, speaker emojis, >40s summary-first rule, inline buttons, .txt export >4000 chars)."
+    rejected: "Redesigning status messages or adding custom web UI now."
+    rationale: "User confirmed keeping current UX as-is for now."
+  - topic: migration
+    chosen: "Not applicable — keep SQLite with idempotent ALTER TABLE statements in Database.init()."
+    rejected: "Migrating to PostgreSQL or introducing a heavy migration framework."
+    rationale: "Small private user base and simple two-table schema make SQLite sufficient."
+  - topic: cycle2_checkpoint
+    chosen: "Approved Cycle 2 architecture, data model, and technical/sensitive-data constraints."
+    rejected: "None"
+    rationale: "Confirmed by user before entering Cycle 3."
+  - topic: constraints_and_sensitive_data
+    chosen: "6-month local retention policy for stored transcriptions; no per-user quota on paid LLM mode; trusted private user base."
+    rejected: "Indefinite local retention or per-user billing/quota enforcement."
+    rationale: "Private bot for author and colleagues; 6 months balances translation/history utility against storing old transcripts indefinitely."
+  - topic: project_type_and_artifacts
+    chosen: "Project Knowledge (.agents/skills/project-knowledge/) is the authoritative documentation; CONCEPT.md is treated as historical draft."
+    rejected: "Maintaining CONCEPT.md in parallel as a second source of truth."
+    rationale: "CONCEPT.md already drifted from code (e.g., pydub, free-only LLM)."
+  - topic: cycle1_checkpoint
+    chosen: "Approved Cycle 1 project definition (scope, live MVP, YouTube-first priorities, iterative feature workflow with backlog.md)."
+    rejected: "None"
+    rationale: "Confirmed by user before entering Cycle 2."
+  - topic: scope_boundaries
+    chosen: "Private Telegram bot with cloud STT/LLM; >20 MB Telegram limit bypass kept in scope as a potential future capability; YouTube first, other link sources (Google Drive, Zoom, Rutube, direct video) possible later."
+    rejected: "Public launch/monetization, web UI, self-hosted local Whisper."
+    rationale: "Personal pet project shared with a few colleagues; cloud APIs keep server load low and UX stays inside Telegram."
+  - topic: development_approach
+    chosen: "Iterative feature-by-feature development via user-spec-planning; deferred ideas (including CONCEPT.md v2/v3) stored in root backlog.md."
+    rejected: "All-at-once v2/v3 rewrite or dropping CONCEPT.md ideas."
+    rationale: "MVP is already live; incremental specs keep scope controlled while preserving future ideas in backlog.md."
+
+cycle1_project_definition:
+  project_identity:
+    score: 90
+    status: complete
+    value: "VoiceToText Bot (repo: Voice-To-Text) — private Telegram bot that converts voice messages, video notes, and audio/video call recordings into speaker-diarized, verbatim-formatted text with summaries and on-demand Russian translation."
+    gaps: []
+    required: true
+    evidence: ["README.md", "CONCEPT.md", "bot/main.py"]
+  purpose_and_problem:
+    score: 90
+    status: complete
+    value: "Solves the problem of receiving frequent voice messages and call recordings when there is no time or ability to listen (e.g., during meetings). Structured verbatim transcription plus concise summary lets users quickly grasp the essence by reading."
+    gaps: []
+    required: true
+    evidence: ["README.md", "CONCEPT.md"]
+  audience_and_use_cases:
+    score: 85
+    status: complete
+    value: "Personal pet project for the author plus a small group of colleagues (invite/admin-approval access). Core use cases: reading incoming voice messages during meetings, summarizing long voice messages and call recordings, translating non-Russian recordings to Russian."
+    gaps: []
+    required: true
+    evidence: ["bot/handlers/start.py", "bot/handlers/admin.py"]
+  capabilities:
+    score: 90
+    status: complete
+    value: "Current live capabilities: Telegram intake (voice, video notes, audio, video, supported documents up to 20 MB / 2h); FFmpeg extraction to 16 kHz mono WAV; AssemblyAI universal-2 STT with speaker diarization and auto language detection; OpenRouter LLM verbatim formatting + summary (top for >40s, bottom for <=40s) with per-user paid/free mode (/llmode) and free fallback chain; on-demand Russian translation button for non-Russian transcripts; 30s heartbeat updates; message splitting (4096 chars) + .txt export (>4000 chars); admin access approval flow and usage/balance stats (/users, /approve, /revoke, /stats)."
+    gaps: []
+    required: true
+    evidence: ["bot/handlers/start.py", "bot/handlers/admin.py", "bot/handlers/media.py", "bot/services/audio.py", "bot/services/transcriber.py", "bot/services/formatter.py"]
+  scope_boundaries:
+    score: 90
+    status: complete
+    value: "Included: private invite-gated Telegram bot for author and several colleagues; cloud STT (AssemblyAI) and cloud LLM (OpenRouter); planned YouTube link intake (with future extensibility to Google Drive, Zoom, Rutube, direct video links); potential >20 MB Telegram file limit bypass (e.g., Local Bot API Server). Excluded (Out of Scope): public SaaS/monetization, web/mobile UI, self-hosted local STT (Whisper)."
+    gaps: []
+    required: true
+    evidence: ["README.md", "CONCEPT.md", "git:4dea085"]
+  priorities_and_mvp:
+    score: 85
+    status: complete
+    value: "Live MVP covers Telegram audio/video intake, FFmpeg extraction, AssemblyAI diarized STT, OpenRouter verbatim formatting + summary (paid/free modes), Russian translation, heartbeat, .txt export, and admin access control. Next priorities: (1) YouTube link intake (subtitles -> summary, or offer full audio transcription; prior attempt removed in 4dea085 due to YouTube cookies complexity); (2) UX convenience polish; (3) >20 MB bypass & other video link sources as needed."
+    gaps: []
+    required: true
+    evidence: ["CONCEPT.md", "git:4dea085"]
+  development_approach:
+    score: 85
+    status: complete
+    value: "Phased, feature-by-feature development using user-spec-planning after the live MVP. Immediate next feature: YouTube links. Additional link sources, >20 MB bypass, UX improvements, and CONCEPT.md v2/v3 ideas are tracked in root backlog.md for later prioritization."
+    gaps: []
+    required: true
+    evidence: ["CONCEPT.md"]
+  post_launch_ideas:
+    score: 85
+    status: complete
+    value: "To be recorded in backlog.md: YouTube link intake (immediate next); additional link sources (Google Drive, Zoom, Rutube, direct links); Telegram >20 MB limit bypass (Local Bot API Server); CONCEPT.md v2/v3 ideas (speaker naming, manual language selection, /history, user settings, key takeaways/action items, Google Docs/Notion export, custom terminology dictionary)."
+    gaps: []
+    required: false
+    evidence: ["CONCEPT.md"]
+
+cycle2_architecture:
+  project_type_and_artifacts:
+    score: 95
+    status: complete
+    value: "Coding project (Python async Telegram bot). Authoritative artifacts: bot/ source code, requirements.txt, Dockerfile, docker-compose.yml, .env.example, and Project Knowledge (.agents/skills/project-knowledge/). CONCEPT.md is kept only as a historical initial draft."
+    gaps: []
+    required: true
+    evidence: ["bot/main.py", "requirements.txt", "Dockerfile", "docker-compose.yml", ".env.example"]
+  stack_and_rationale:
+    score: 85
+    status: complete
+    value: "Python 3.11 (python:3.11-slim), aiogram 3.4+ (aiohttp 3.9+, 300s timeout), httpx[http2] 0.27+, FFmpeg/ffprobe via asyncio subprocess (no pydub despite CONCEPT.md), AssemblyAI REST API v2 (universal-2 + diarization), OpenRouter API v1 (paid fast models GPT-4o-mini/Claude-3-Haiku with fallback to configured & auto-discovered free models ctx>=16K), SQLite via aiosqlite 0.19+, python-dotenv, Docker Compose (network_mode: host, TZ=Europe/Moscow). Rationale: cloud STT/LLM keeps server load minimal on lightweight hardware while providing strong diarization."
+    gaps: []
+    required: true
+    evidence: ["requirements.txt", "Dockerfile", "docker-compose.yml", "bot/config.py", "bot/services/transcriber.py", "bot/services/formatter.py", "bot/services/audio.py", "CONCEPT.md"]
+  structure_and_components:
+    score: 95
+    status: complete
+    value: "bot/main.py (entrypoint, polling, router wiring); bot/config.py (env config dataclasses & DEFAULT_MODELS); bot/database/db.py (Database singleton, SQLite schema & inline auto-migrations, stats & local AssemblyAI balance); bot/handlers/start.py (/start, access request/approval callbacks, /llmode); bot/handlers/admin.py (IsAdminFilter, /users, /approve, /revoke, /stats); bot/handlers/media.py (voice/video_note/video/audio/document handlers, processing pipeline, 30s heartbeat, .txt export, translate_ callback); bot/services/auth.py (authorization guard); bot/services/audio.py (FFmpeg/ffprobe, /tmp/voicetotext temp management); bot/services/transcriber.py (AssemblyAI upload/create/poll, Telegram output formatting, message splitting, RU/EN localizations); bot/services/formatter.py (OpenRouter verbatim formatting, summary, RU translation, live /v1/credits, free model discovery)."
+    gaps: []
+    required: true
+    evidence: ["bot/main.py", "bot/config.py", "bot/database/db.py", "bot/handlers/start.py", "bot/handlers/admin.py", "bot/handlers/media.py", "bot/services/auth.py", "bot/services/audio.py", "bot/services/transcriber.py", "bot/services/formatter.py"]
+  dependencies_and_integrations:
+    score: 85
+    status: complete
+    value: "External services: Telegram Bot API (polling + file download), AssemblyAI REST API v2 (upload, transcript, polling), OpenRouter API v1 (chat completions, /credits, /models). System binary: ffmpeg & ffprobe. Python deps: aiogram, aiohttp, aiosqlite, python-dotenv, httpx[http2]."
+    gaps: []
+    required: true
+    evidence: ["requirements.txt", "Dockerfile", "bot/services/transcriber.py", "bot/services/formatter.py", "bot/services/audio.py"]
+  data_flow_and_model:
+    score: 90
+    status: complete
+    value: "Flow: Telegram media -> /tmp/voicetotext -> ffprobe duration check -> AssemblyAI local balance check -> FFmpeg 16kHz mono WAV -> AssemblyAI upload/transcript/poll -> save raw_text to SQLite -> OpenRouter verbatim formatting & summary (fallback to raw text on timeout/error) -> chunked Telegram replies (<=4096 chars) + .txt document (>4000 chars) + optional translate_{id} button -> delete temp files. SQLite (data/bot.db) tables: users(user_id PK, username, full_name, status, llm_mode, created_at) and transcriptions(id PK, user_id FK, file_name, file_type, duration_seconds, language, speakers_count, status, created_at, completed_at, raw_text)."
+    gaps: []
+    required: true
+    evidence: ["bot/database/db.py", "bot/handlers/media.py", "bot/services/audio.py", "bot/services/transcriber.py", "bot/services/formatter.py"]
+  constraints_and_sensitive_data:
+    score: 90
+    status: complete
+    value: "Technical limits: 20 MB Telegram Bot API file limit (MAX_FILE_SIZE), 2h audio duration (MAX_AUDIO_DURATION), 30 min AssemblyAI poll timeout, 60s per-model / 90s total LLM timeout, verbatim length guards (>=100% formatting, >=50% translation), up to 5 concurrent AssemblyAI free-tier jobs. No per-user quotas or restrictions on paid LLM mode (trusted small group). Sensitive data: secrets (BOT_TOKEN, ADMIN_ID, ASSEMBLYAI_API_KEY, OPENROUTER_API_KEY) live only in .env (git-ignored); audio is sent to AssemblyAI and text to OpenRouter; local SQLite (data/bot.db) stores raw_text with an agreed 6-month retention policy scoped to clearing raw_text (preserving transcriptions rows for local AssemblyAI balance and /stats; auto-cleanup not yet implemented in code); temp audio files in /tmp/voicetotext are deleted immediately after processing."
+    gaps: []
+    required: true
+    evidence: [".env.example", "bot/config.py", "bot/services/transcriber.py", "bot/services/formatter.py", "bot/database/db.py", "bot/handlers/media.py"]
+
+cycle3_operations_and_domains:
+  patterns_and_workflow:
+    score: 88
+    status: complete
+    value: "Git workflow: main (production-ready, protected by user approval before push) + dev (active development, created locally from main). Quality gates: automated tests (pytest) and CI pipeline are required target gates (not yet configured in repository — tracked as follow-up/backlog). Code patterns: async aiogram 3 routers (start, admin, media); sync httpx HTTP/2 calls run via asyncio.to_thread; Database singleton with idempotent startup ALTER TABLE; verbatim LLM length guards (>=100% format, >=50% translate) with fallback to raw text; RU/EN LOCALIZATIONS dict; temp files under /tmp/voicetotext always cleaned in finally; rejected users are instructed on /start to contact admin (reinstatement via /approve <user_id>)."
+    gaps: []
+    required: true
+    evidence: ["bot/database/db.py", "bot/services/transcriber.py", "bot/services/formatter.py", "bot/handlers/media.py"]
+  deployment_and_operations:
+    score: 88
+    status: complete
+    value: "Host/environment: single production instance on user's home machine running Docker Compose service voicetotext-bot (python:3.11-slim + ffmpeg + curl, restart: unless-stopped, network_mode: host, TZ=Europe/Moscow, mounts ./bot:/app/bot and ./data:/app/data). No VPN/network quirks. Configuration names: .env (BOT_TOKEN, ADMIN_ID, ASSEMBLYAI_API_KEY, OPENROUTER_API_KEY, OPENROUTER_MODELS, MAX_AUDIO_DURATION, MAX_FILE_SIZE, LOG_LEVEL, ASSEMBLYAI_INITIAL_BALANCE, ASSEMBLYAI_RATE_PER_HOUR). Delivery & rollback: SDD flow — develop/verify on dev, merge to main with user approval, update home machine and run docker compose up -d --build; rollback by checking out previous main commit and rebuilding. Monitoring: stdout container logs + /stats command (no external alerts configured). Backups: automated SQLite backups (data/bot.db) do not exist yet and must be implemented."
+    gaps: []
+    required: true
+    evidence: ["Dockerfile", "docker-compose.yml", ".env.example"]
+  migration:
+    score: 90
+    status: not_applicable
+    value: "Not applicable: no DB engine or platform migration is planned; SQLite (data/bot.db) remains with idempotent ALTER TABLE schema evolution in Database.init()."
+    gaps: []
+    required: true
+    evidence: ["bot/database/db.py"]
+  ux_design_accessibility:
+    score: 85
+    status: complete
+    value: "Telegram chat UI only (keep current UX as-is): Russian-first bot UI and inline buttons (access request, admin approve/reject, Russian translation); transcription header/summary localized to detected audio language (RU/EN map, fallback EN); color-coded speaker emojis; separate per-stage status messages + 30s heartbeat; summary at top for >40s audio and at bottom for <=40s; message split at 4096 chars + .txt document export at >4000 chars. No web UI/accessibility framework applicable."
+    gaps: []
+    required: true
+    evidence: ["bot/handlers/start.py", "bot/handlers/media.py", "bot/services/transcriber.py", "bot/services/formatter.py"]
+  domain_areas:
+    score: 90
+    status: complete
+    value: "Compact single-service Telegram bot (~10 Python modules). No separate subdomain requires its own domain reference file yet; Standard 4-file Project Knowledge (project.md, architecture.md, patterns.md, deployment.md) + SKILL.md router covers all context boundaries cleanly without a separate ux-guidelines.md."
+    gaps: []
+    required: true
+    evidence: ["bot/"]
