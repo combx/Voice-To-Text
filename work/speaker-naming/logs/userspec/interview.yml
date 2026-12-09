@@ -3,8 +3,8 @@
 
 interview_metadata:
   started: "2026-12-09T08:56:48Z"
-  last_updated: "2026-12-09T11:44:07Z"
-  status: "in_progress"  # in_progress | completed
+  last_updated: "2026-12-09T11:49:19Z"
+  status: "completed"  # in_progress | completed
   can_resume: true
 
 conversation_history:
@@ -54,6 +54,12 @@ conversation_history:
       5. Expand Acceptance and Verification with explicit pytest rows for final chunk + .txt delivery, re-renaming '(сейчас: ...)', expired (>180d) handler response, stale callbacks, '/' command cancellation, and HTML escaping in §3/§4/§5.
     user_answer: |
       подтверждаю
+  - asked_at: "2026-12-09 11:49:19"
+    topic_keys: ["approval"]
+    agent_questions: |
+      Раунд 2 валидации завершился 3/3 clean. Утверждаете спецификацию work/speaker-naming/user-spec.md?
+    user_answer: |
+      утверждаю
 
 general_understanding:
   feature_name:

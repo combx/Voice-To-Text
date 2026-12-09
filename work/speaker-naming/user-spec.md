@@ -1,6 +1,6 @@
 ---
 created: 2026-12-09
-status: draft
+status: approved
 type: feature
 ---
 
