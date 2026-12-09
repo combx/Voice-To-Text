@@ -3,7 +3,7 @@
 
 interview_metadata:
   started: "2026-12-09T08:56:48Z"
-  last_updated: "2026-12-09T11:33:17Z"
+  last_updated: "2026-12-09T11:44:07Z"
   status: "in_progress"  # in_progress | completed
   can_resume: true
 
@@ -43,6 +43,17 @@ conversation_history:
       4. Валидация ввода и граничные случаи: ограничить имя до 50 символов (одна строка, непустое); если пропущены все спикеры без изменений — завершать коротким «Имена не изменены» без повторной отправки расшифровки; если расшифровке >180 дней и текст очищен — отвечать, что текст удалён по сроку хранения?
     user_answer: |
       все верно, согласен со всеми твоими предложениями
+  - asked_at: "2026-12-09 11:44:07"
+    topic_keys: ["user_stories", "edge_cases", "error_scenarios", "risks", "technical_decisions", "verification_strategy"]
+    agent_questions: |
+      Validation Round 1 corrections batch:
+      1. Apply html.escape(..., quote=False) across all Telegram output points (§3 prompts/quotes, §4 renamed chunks, §5 translation output), keeping DB and .txt unescaped, and handle send errors safely after status_msg.delete() in translation.
+      2. Never accept any '/'-prefixed text as a speaker name: known commands reset FSM and execute; unhandled '/' commands in active FSM (e.g. non-admin /stats or /cancel) reset FSM without saving and reply 'Именование спикеров отменено'.
+      3. Parameterize callback_data as rename_start:{id}, rename_skip:{id}:{step}, rename_cancel:{id}, remove keyboard on completed/superseded prompts, and reject mismatched id/step or stale callbacks without mutating active state.
+      4. Save formatted_text inside _process_media before sending the last chunk with the rename button; re-check non-NULL base text before saving speaker_names in §4 in case 180-day cleanup ran mid-dialog.
+      5. Expand Acceptance and Verification with explicit pytest rows for final chunk + .txt delivery, re-renaming '(сейчас: ...)', expired (>180d) handler response, stale callbacks, '/' command cancellation, and HTML escaping in §3/§4/§5.
+    user_answer: |
+      подтверждаю
 
 general_understanding:
   feature_name:
