@@ -1,12 +1,25 @@
 """Media file handlers — voice messages, video notes, and uploaded files."""
 
+import asyncio
+import html
 import logging
+import time
 from pathlib import Path
 
 from aiogram import Router, F, Bot
-from aiogram.types import Message, FSInputFile, CallbackQuery
+from aiogram.filters import StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from bot.services.auth import is_user_authorized
+from bot.services.auth import is_user_authorized, is_user_id_authorized
 from bot.services.audio import (
     extract_audio,
     get_audio_duration,
@@ -20,14 +33,88 @@ from bot.services.audio import (
 from bot.config import load_config
 from bot.database.db import get_db
 from bot.services.formatter import format_with_llm
-from bot.services.transcriber import transcribe_audio, format_transcription, split_message, LOCALIZATIONS
+from bot.services.transcriber import (
+    LOCALIZATIONS,
+    apply_speaker_names,
+    extract_speaker_snippet,
+    format_transcription,
+    speaker_color_for_number,
+    split_message,
+    transcribe_audio,
+    validate_speaker_name,
+)
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="media")
 
-import asyncio
-import time
+
+class SpeakerNamingStates(StatesGroup):
+    """FSM states for step-by-step post-transcription speaker naming."""
+
+    waiting_for_name = State()
+
+
+async def clear_active_naming_state(
+    bot: Bot | None, state: FSMContext | None
+) -> bool:
+    """Clear active speaker-naming FSM state atomically before removing prompt keyboard."""
+    if state is None:
+        return False
+
+    if await state.get_state() is None:
+        return False
+
+    data = await state.get_data()
+    prompt_chat_id = data.get("prompt_chat_id")
+    prompt_message_id = data.get("prompt_message_id")
+    # Clear FSM state BEFORE any Telegram network await to prevent double-tap races
+    await state.clear()
+
+    if bot is not None and prompt_chat_id is not None and prompt_message_id is not None:
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=prompt_chat_id,
+                message_id=prompt_message_id,
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+    return True
+
+
+def build_transcription_keyboard(
+    transcription_id: int,
+    language: str | None,
+    speakers_count: int,
+    *,
+    has_custom_names: bool = False,
+) -> InlineKeyboardMarkup | None:
+    """Build inline keyboard for the final chunk of a transcription."""
+    builder = InlineKeyboardBuilder()
+    added = False
+
+    if speakers_count >= 2:
+        label = "🏷 Изменить имена" if has_custom_names else "🏷 Назвать спикеров"
+        builder.row(
+            InlineKeyboardButton(
+                text=label,
+                callback_data=f"rename_start:{transcription_id}",
+            )
+        )
+        added = True
+
+    if language != "ru":
+        builder.row(
+            InlineKeyboardButton(
+                text="🇷🇺 Перевести на русский",
+                callback_data=f"translate_{transcription_id}",
+            )
+        )
+        added = True
+
+    return builder.as_markup() if added else None
 
 async def _download_telegram_file(bot: Bot, file_id: str, suffix: str = ".ogg") -> tuple[str, float]:
     """Download a file from Telegram.
@@ -223,27 +310,23 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
                 heartbeat_active = False
                 heartbeat_task.cancel()
 
-        # Format and send result
+        # Format, persist canonical text BEFORE sending buttons, and deliver result
         formatted = format_transcription(
             result, file_name, duration_str,
             llm_text=llm_result.formatted_text if llm_result and not llm_result.error else None,
             llm_model=llm_result.model_used if llm_result and not llm_result.error else None,
         )
+        await db.save_formatted_text(transcription_id, formatted)
+
         parts = split_message(formatted)
+        final_keyboard = build_transcription_keyboard(
+            transcription_id,
+            result.language,
+            result.speakers_count,
+            has_custom_names=False,
+        )
         for i, part in enumerate(parts):
-            # Only add the translation button to the LAST part of the message
-            # and only if the language is NOT Russian
-            reply_markup = None
-            if i == len(parts) - 1 and result.language != "ru":
-                from aiogram.utils.keyboard import InlineKeyboardBuilder
-                from aiogram.types import InlineKeyboardButton
-                builder = InlineKeyboardBuilder()
-                builder.row(InlineKeyboardButton(
-                    text="🇷🇺 Перевести на русский",
-                    callback_data=f"translate_{transcription_id}"
-                ))
-                reply_markup = builder.as_markup()
-            
+            reply_markup = final_keyboard if i == len(parts) - 1 else None
             await message.answer(part, reply_markup=reply_markup)
 
         # Export to .txt for long transcriptions
@@ -304,6 +387,8 @@ async def _handle_media_item(
     check_format: bool = False
 ) -> None:
     """Generic handler for validating, downloading, and processing media."""
+    await clear_active_naming_state(message.bot, kwargs.get("state"))
+
     config = kwargs.get("config") or load_config()
     if not await is_user_authorized(message, config):
         return
@@ -398,49 +483,482 @@ async def handle_document(message: Message, **kwargs) -> None:
     )
 
 
+# ─── Speaker Naming FSM & Callbacks ─────────────────────────────────
+
+
+def _parse_int_field(parts: list[str], index: int) -> int | None:
+    try:
+        return int(parts[index])
+    except (IndexError, ValueError):
+        return None
+
+
+def _can_access_transcription(record: dict, user_id: int, admin_id: int) -> bool:
+    return user_id == admin_id or record.get("user_id") == user_id
+
+
+def _resolve_callback_chat_id(callback: CallbackQuery) -> int:
+    """Resolve chat_id safely even when callback.message is InaccessibleMessage (>48h) or None."""
+    msg = getattr(callback, "message", None)
+    chat = getattr(msg, "chat", None) if msg is not None else None
+    if chat is not None and getattr(chat, "id", None) is not None:
+        return chat.id
+    return callback.from_user.id
+
+
+def _resolve_message_chat_id(message: Message) -> int:
+    chat = getattr(message, "chat", None)
+    if chat is not None and getattr(chat, "id", None) is not None:
+        return chat.id
+    return message.from_user.id
+
+
+async def _remove_message_keyboard(bot: Bot | None, chat_id: int | None, message_id: int | None) -> None:
+    if bot is None or chat_id is None or message_id is None:
+        return
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup=None,
+        )
+    except Exception:
+        pass
+
+
+async def _send_speaker_prompt(
+    bot: Bot,
+    chat_id: int,
+    state: FSMContext,
+    transcription_id: int,
+    step: int,
+    draft_names: dict[str, str],
+    snippets: dict[str, str],
+) -> None:
+    """Send the step-by-step prompt for speaker `step` and record its message ID."""
+    emoji = speaker_color_for_number(step)
+    header = f"Кто {emoji} Спикер {step}?"
+    current_name = draft_names.get(str(step))
+    if current_name:
+        header += f" (сейчас: {html.escape(current_name, quote=False)})"
+
+    lines = [header]
+    snippet = snippets.get(str(step))
+    if snippet:
+        lines.append(f"💬 «{html.escape(snippet, quote=False)}»")
+    lines.append("\nВведите имя (до 50 символов) или нажмите «Пропустить»:")
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⏭ Пропустить",
+                    callback_data=f"rename_skip:{transcription_id}:{step}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data=f"rename_cancel:{transcription_id}",
+                ),
+            ]
+        ]
+    )
+    sent = await bot.send_message(chat_id=chat_id, text="\n".join(lines), reply_markup=keyboard)
+    # Only record prompt_message_id if this dialog and step are still active
+    if await state.get_state() == SpeakerNamingStates.waiting_for_name.state:
+        current = await state.get_data()
+        if (
+            current.get("transcription_id") == transcription_id
+            and current.get("current_step") == step
+        ):
+            await state.update_data(
+                prompt_chat_id=sent.chat.id if getattr(sent, "chat", None) else chat_id,
+                prompt_message_id=getattr(sent, "message_id", None),
+            )
+
+
+async def _finalize_speaker_naming(
+    bot: Bot,
+    chat_id: int,
+    snapshot: dict,
+) -> None:
+    """Complete the naming dialog using pre-cleared FSM snapshot and deliver updated output."""
+    transcription_id: int = snapshot["transcription_id"]
+    draft_names: dict[str, str] = dict(snapshot.get("draft_names") or {})
+    initial_names: dict[str, str] = dict(snapshot.get("initial_names") or {})
+
+    if draft_names == initial_names:
+        await bot.send_message(chat_id=chat_id, text="Имена не изменены.")
+        return
+
+    db = get_db()
+    record = await db.get_transcription(transcription_id)
+    base_text = (record.get("formatted_text") or record.get("raw_text")) if record else None
+    if not base_text:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⏳ Текст этой расшифровки уже удалён по сроку хранения (180 дней).",
+        )
+        return
+
+    await db.save_speaker_names(transcription_id, draft_names)
+
+    plain_updated = apply_speaker_names(base_text, draft_names, escape_html=False)
+    html_updated = html.escape(plain_updated, quote=False)
+
+    parts = split_message(html_updated, max_len=4096)
+    keyboard = build_transcription_keyboard(
+        transcription_id,
+        record.get("language"),
+        record.get("speakers_count") or 0,
+        has_custom_names=bool(draft_names),
+    )
+
+    try:
+        for i, part in enumerate(parts):
+            reply_markup = keyboard if i == len(parts) - 1 else None
+            await bot.send_message(chat_id=chat_id, text=part, reply_markup=reply_markup)
+
+        if len(plain_updated) > 4000:
+            file_name = record.get("file_name") or f"transcription_{transcription_id}"
+            txt_path = str(TEMP_DIR / f"transcription_{transcription_id}_named.txt")
+            try:
+                with open(txt_path, "w", encoding="utf-8") as f:
+                    f.write(plain_updated)
+                doc = FSInputFile(txt_path, filename=f"{file_name}_расшифровка.txt")
+                await bot.send_document(
+                    chat_id=chat_id,
+                    document=doc,
+                    caption="📄 Обновлённая расшифровка в текстовом файле",
+                )
+            finally:
+                cleanup_temp_file(txt_path)
+    except Exception as e:
+        logger.exception("Failed to send renamed transcription %s: %s", transcription_id, e)
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="❌ Не удалось отправить обновлённую расшифровку. Попробуйте ещё раз.",
+            )
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data.startswith("rename_start:"))
+async def handle_rename_start(callback: CallbackQuery, state: FSMContext, **kwargs) -> None:
+    """Start or restart step-by-step speaker naming for a transcription."""
+    config = kwargs.get("config") or load_config()
+    transcription_id = _parse_int_field(callback.data.split(":"), 1)
+    if transcription_id is None:
+        await callback.answer("❌ Некорректный идентификатор расшифровки.", show_alert=True)
+        return
+
+    if not await is_user_id_authorized(callback.from_user.id, config):
+        await callback.answer("❌ У вас нет доступа.", show_alert=True)
+        return
+
+    db = get_db()
+    record = await db.get_transcription(transcription_id)
+    if record and not _can_access_transcription(record, callback.from_user.id, config.bot.admin_id):
+        await callback.answer("❌ У вас нет доступа.", show_alert=True)
+        return
+
+    chat_id = _resolve_callback_chat_id(callback)
+    if not record or (not record.get("formatted_text") and not record.get("raw_text")):
+        await callback.answer()
+        await callback.bot.send_message(
+            chat_id=chat_id,
+            text="⏳ Текст этой расшифровки уже удалён по сроку хранения (180 дней) либо недоступен.",
+        )
+        return
+
+    speakers_count = record.get("speakers_count") or 0
+    if speakers_count < 2:
+        await callback.answer(
+            "Именование доступно только для записей с 2 и более спикерами.",
+            show_alert=True,
+        )
+        return
+
+    await clear_active_naming_state(callback.bot, state)
+
+    snippet_source = record.get("raw_text") or record.get("formatted_text")
+    snippets: dict[str, str] = {}
+    for n in range(1, speakers_count + 1):
+        snippet = extract_speaker_snippet(snippet_source, n, max_len=100)
+        if snippet:
+            snippets[str(n)] = snippet
+
+    saved_names = dict(record.get("speaker_names") or {})
+    await state.set_state(SpeakerNamingStates.waiting_for_name)
+    await state.set_data(
+        {
+            "transcription_id": transcription_id,
+            "current_step": 1,
+            "speakers_count": speakers_count,
+            "draft_names": dict(saved_names),
+            "initial_names": dict(saved_names),
+            "snippets": snippets,
+            "prompt_chat_id": None,
+            "prompt_message_id": None,
+        }
+    )
+
+    await callback.answer()
+    await _send_speaker_prompt(
+        callback.bot,
+        chat_id,
+        state,
+        transcription_id=transcription_id,
+        step=1,
+        draft_names=dict(saved_names),
+        snippets=snippets,
+    )
+
+
+@router.callback_query(F.data.startswith("rename_skip:"))
+async def handle_rename_skip(callback: CallbackQuery, state: FSMContext, **kwargs) -> None:
+    """Skip naming the current speaker and advance to the next step atomically."""
+    config = kwargs.get("config") or load_config()
+    if not await is_user_id_authorized(callback.from_user.id, config):
+        await callback.answer("❌ У вас нет доступа.", show_alert=True)
+        return
+
+    parts = callback.data.split(":")
+    transcription_id = _parse_int_field(parts, 1)
+    step = _parse_int_field(parts, 2)
+    if transcription_id is None or step is None:
+        await callback.answer("❌ Некорректные данные кнопки.", show_alert=True)
+        return
+
+    current_state = await state.get_state()
+    data = await state.get_data()
+    if (
+        current_state != SpeakerNamingStates.waiting_for_name.state
+        or data.get("transcription_id") != transcription_id
+        or data.get("current_step") != step
+    ):
+        await callback.answer(
+            "⏳ Эта кнопка устарела. Нажмите «🏷 Назвать спикеров» снова.",
+            show_alert=True,
+        )
+        return
+
+    prompt_chat_id = data.get("prompt_chat_id")
+    prompt_message_id = data.get("prompt_message_id")
+    speakers_count = data["speakers_count"]
+    draft_names = dict(data.get("draft_names") or {})
+    snippets = dict(data.get("snippets") or {})
+    chat_id = _resolve_callback_chat_id(callback)
+
+    # Commit FSM transition BEFORE any Telegram network await to prevent double-tap races
+    if step >= speakers_count:
+        snapshot = dict(data)
+        await state.clear()
+        await _remove_message_keyboard(callback.bot, prompt_chat_id, prompt_message_id)
+        await callback.answer()
+        await _finalize_speaker_naming(callback.bot, chat_id, snapshot)
+    else:
+        await state.update_data(
+            current_step=step + 1,
+            draft_names=draft_names,
+            prompt_chat_id=None,
+            prompt_message_id=None,
+        )
+        await _remove_message_keyboard(callback.bot, prompt_chat_id, prompt_message_id)
+        await callback.answer()
+        await _send_speaker_prompt(
+            callback.bot,
+            chat_id,
+            state,
+            transcription_id=transcription_id,
+            step=step + 1,
+            draft_names=draft_names,
+            snippets=snippets,
+        )
+
+
+@router.callback_query(F.data.startswith("rename_cancel:"))
+async def handle_rename_cancel(callback: CallbackQuery, state: FSMContext, **kwargs) -> None:
+    """Cancel an active speaker-naming dialog without persisting draft changes."""
+    config = kwargs.get("config") or load_config()
+    if not await is_user_id_authorized(callback.from_user.id, config):
+        await callback.answer("❌ У вас нет доступа.", show_alert=True)
+        return
+
+    transcription_id = _parse_int_field(callback.data.split(":"), 1)
+    if transcription_id is None:
+        await callback.answer("❌ Некорректные данные кнопки.", show_alert=True)
+        return
+
+    current_state = await state.get_state()
+    data = await state.get_data()
+    if (
+        current_state != SpeakerNamingStates.waiting_for_name.state
+        or data.get("transcription_id") != transcription_id
+    ):
+        await callback.answer(
+            "⏳ Эта кнопка устарела. Нажмите «🏷 Назвать спикеров» снова.",
+            show_alert=True,
+        )
+        return
+
+    # clear_active_naming_state clears FSM before Telegram network I/O
+    await clear_active_naming_state(callback.bot, state)
+    await callback.answer()
+    await callback.bot.send_message(
+        chat_id=_resolve_callback_chat_id(callback),
+        text="❌ Именование спикеров отменено.",
+    )
+
+
+@router.message(StateFilter(SpeakerNamingStates.waiting_for_name), F.text.startswith("/"))
+async def handle_rename_command_interrupt(message: Message, state: FSMContext) -> None:
+    """Cancel active naming dialog on any unhandled slash command (e.g. non-admin /stats, /cancel)."""
+    await clear_active_naming_state(message.bot, state)
+    await message.answer("❌ Именование спикеров отменено.")
+
+
+@router.message(StateFilter(SpeakerNamingStates.waiting_for_name), F.text)
+async def handle_rename_text_input(message: Message, state: FSMContext, **kwargs) -> None:
+    """Validate and record a speaker name entered during the step-by-step dialog."""
+    config = kwargs.get("config") or load_config()
+    if not await is_user_id_authorized(message.from_user.id, config):
+        await clear_active_naming_state(message.bot, state)
+        await message.answer("❌ У вас нет доступа к боту.")
+        return
+
+    # Re-verify active state after auth DB await in case state was concurrently cleared
+    if await state.get_state() != SpeakerNamingStates.waiting_for_name.state:
+        return
+
+    cleaned_name, error = validate_speaker_name(message.text)
+    if error is not None or cleaned_name is None:
+        await message.answer(error or "❌ Некорректное имя спикера.")
+        return
+
+    data = await state.get_data()
+    if "transcription_id" not in data or "current_step" not in data:
+        await state.clear()
+        return
+
+    transcription_id = data["transcription_id"]
+    step = data["current_step"]
+    speakers_count = data["speakers_count"]
+    prompt_chat_id = data.get("prompt_chat_id")
+    prompt_message_id = data.get("prompt_message_id")
+    draft_names = dict(data.get("draft_names") or {})
+    draft_names[str(step)] = cleaned_name
+    snippets = dict(data.get("snippets") or {})
+    chat_id = _resolve_message_chat_id(message)
+
+    # Commit FSM transition BEFORE any Telegram network await to prevent rapid-message races
+    if step >= speakers_count:
+        snapshot = dict(data)
+        snapshot["draft_names"] = draft_names
+        await state.clear()
+        await _remove_message_keyboard(message.bot, prompt_chat_id, prompt_message_id)
+        await _finalize_speaker_naming(message.bot, chat_id, snapshot)
+    else:
+        await state.update_data(
+            current_step=step + 1,
+            draft_names=draft_names,
+            prompt_chat_id=None,
+            prompt_message_id=None,
+        )
+        await _remove_message_keyboard(message.bot, prompt_chat_id, prompt_message_id)
+        await _send_speaker_prompt(
+            message.bot,
+            chat_id,
+            state,
+            transcription_id=transcription_id,
+            step=step + 1,
+            draft_names=draft_names,
+            snippets=snippets,
+        )
+
+
 # ─── Translation Callback Handler ───────────────────────────────────
 
 @router.callback_query(F.data.startswith("translate_"))
-async def handle_translate_callback(callback: CallbackQuery) -> None:
+async def handle_translate_callback(callback: CallbackQuery, **kwargs) -> None:
     """Handle 'Translate to Russian' button click."""
-    transcription_id = int(callback.data.split("_")[1])
-    
-    # Send temporary status
+    config = kwargs.get("config") or load_config()
+    transcription_id = _parse_int_field(callback.data.split("_"), 1)
+    if transcription_id is None:
+        await callback.answer("❌ Некорректный идентификатор расшифровки.", show_alert=True)
+        return
+
+    if not await is_user_id_authorized(callback.from_user.id, config):
+        await callback.answer("❌ У вас нет доступа.", show_alert=True)
+        return
+
+    db = get_db()
+    record = await db.get_transcription(transcription_id)
+    if record and not _can_access_transcription(record, callback.from_user.id, config.bot.admin_id):
+        await callback.answer("❌ У вас нет доступа.", show_alert=True)
+        return
+
+    chat_id = _resolve_callback_chat_id(callback)
+    dialogue_text = record.get("raw_text") if record else None
+    if not dialogue_text:
+        await callback.answer()
+        await callback.bot.send_message(
+            chat_id=chat_id,
+            text="⏳ Текст этой расшифровки уже удалён по сроку хранения (180 дней) либо недоступен.",
+        )
+        return
+
+    # Send temporary status only after confirming source text exists
     await callback.answer("⏳ Перевожу на русский...")
-    status_msg = await callback.message.answer("✨ Перевожу текст на русский...")
-    
+    status_msg = await callback.bot.send_message(
+        chat_id=chat_id,
+        text="✨ Перевожу текст на русский...",
+    )
+    status_deleted = False
+
     try:
-        # Get raw text from DB
-        db = get_db()
-        dialogue_text = await db.get_raw_text(transcription_id)
-        
-        if not dialogue_text:
-            await status_msg.edit_text("❌ Ошибка: Оригинальный текст транскрипции не найден в базе данных.")
-            return
+        speaker_names = record.get("speaker_names") or {}
+        if speaker_names:
+            dialogue_text = apply_speaker_names(
+                dialogue_text, speaker_names, escape_html=False
+            )
 
         user = await db.get_user(callback.from_user.id)
         llm_mode = user.get("llm_mode", "paid") if user else "paid"
 
         # Call LLM with translation mode
         llm_result = await format_with_llm(dialogue_text, target_language="ru", mode=llm_mode)
-        
+
         if llm_result.error:
-            await status_msg.edit_text(f"❌ Ошибка перевода: {llm_result.error}")
+            await status_msg.edit_text(
+                f"❌ Ошибка перевода: {html.escape(llm_result.error, quote=False)}"
+            )
             return
 
-        # Prepare translation result
+        # Escape translated text for global ParseMode.HTML
         translated_header = (
-            "🇷🇺 **Перевод на русский**\n"
+            "🇷🇺 <b>Перевод на русский</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
         )
-        full_translated = translated_header + llm_result.formatted_text
-        
+        escaped_translation = html.escape(llm_result.formatted_text, quote=False)
+        full_translated = translated_header + escaped_translation
+
         parts = split_message(full_translated)
-        
+
         await status_msg.delete()
+        status_deleted = True
         for part in parts:
-            await callback.message.answer(part)
-            
+            await callback.bot.send_message(chat_id=chat_id, text=part)
+
     except Exception as e:
         logger.exception("Translation failed: %s", e)
-        await status_msg.edit_text("❌ Извините, не удалось выполнить перевод.")
+        if not status_deleted:
+            try:
+                await status_msg.edit_text("❌ Извините, не удалось выполнить перевод.")
+                return
+            except Exception:
+                pass
+        await callback.bot.send_message(
+            chat_id=chat_id,
+            text="❌ Извините, не удалось выполнить перевод.",
+        )

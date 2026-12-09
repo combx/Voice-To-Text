@@ -1,6 +1,7 @@
 """SQLite database layer using aiosqlite."""
 
 import aiosqlite
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -51,19 +52,22 @@ class Database:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     completed_at TIMESTAMP,
                     raw_text TEXT,
+                    formatted_text TEXT,
+                    speaker_names TEXT,
                     FOREIGN KEY (user_id) REFERENCES users (user_id)
                 )
             """)
             # Auto-migrate: add new columns if they don't exist
-            try:
-                await db.execute("ALTER TABLE transcriptions ADD COLUMN raw_text TEXT")
-            except aiosqlite.OperationalError:
-                pass
-            
-            try:
-                await db.execute("ALTER TABLE users ADD COLUMN llm_mode TEXT NOT NULL DEFAULT 'paid'")
-            except aiosqlite.OperationalError:
-                pass
+            for alter_sql in (
+                "ALTER TABLE transcriptions ADD COLUMN raw_text TEXT",
+                "ALTER TABLE transcriptions ADD COLUMN formatted_text TEXT",
+                "ALTER TABLE transcriptions ADD COLUMN speaker_names TEXT",
+                "ALTER TABLE users ADD COLUMN llm_mode TEXT NOT NULL DEFAULT 'paid'",
+            ):
+                try:
+                    await db.execute(alter_sql)
+                except aiosqlite.OperationalError:
+                    pass
             
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_transcriptions_status "
@@ -188,8 +192,57 @@ class Database:
                 row = await cursor.fetchone()
                 return row[0] if row else None
 
+    async def save_formatted_text(self, transcription_id: int, text: str) -> None:
+        """Save canonical rendered transcript text (before speaker substitution)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE transcriptions SET formatted_text = ? WHERE id = ?",
+                (text, transcription_id),
+            )
+            await db.commit()
+
+    async def save_speaker_names(
+        self, transcription_id: int, speaker_names: dict[str, str]
+    ) -> None:
+        """Persist raw speaker number -> display name mapping as JSON."""
+        payload = json.dumps(speaker_names, ensure_ascii=False) if speaker_names else None
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE transcriptions SET speaker_names = ? WHERE id = ?",
+                (payload, transcription_id),
+            )
+            await db.commit()
+
+    async def get_transcription(self, transcription_id: int) -> Optional[dict]:
+        """Get transcription metadata, stored texts, and parsed speaker_names dict."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM transcriptions WHERE id = ?", (transcription_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                if not row:
+                    return None
+                record = dict(row)
+
+        raw_names = record.get("speaker_names")
+        parsed_names: dict[str, str] = {}
+        if isinstance(raw_names, str) and raw_names:
+            try:
+                decoded = json.loads(raw_names)
+                if isinstance(decoded, dict):
+                    parsed_names = {
+                        str(k): str(v)
+                        for k, v in decoded.items()
+                        if isinstance(v, str) and v
+                    }
+            except json.JSONDecodeError:
+                parsed_names = {}
+        record["speaker_names"] = parsed_names
+        return record
+
     async def cleanup_old_raw_texts(self, retention_days: int = 180) -> int:
-        """Clear stored raw_text older than retention_days while preserving row metadata.
+        """Clear stored transcript text and speaker names older than retention_days.
 
         Keeping transcription rows intact preserves duration_seconds totals used by
         get_stats() and get_balance().
@@ -200,8 +253,9 @@ class Database:
         modifier = f"-{retention_days} days"
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
-                "UPDATE transcriptions SET raw_text = NULL "
-                "WHERE raw_text IS NOT NULL "
+                "UPDATE transcriptions "
+                "SET raw_text = NULL, formatted_text = NULL, speaker_names = NULL "
+                "WHERE (raw_text IS NOT NULL OR formatted_text IS NOT NULL OR speaker_names IS NOT NULL) "
                 "AND COALESCE(completed_at, created_at) < datetime('now', ?)",
                 (modifier,),
             )

@@ -2,8 +2,10 @@
 
 from aiogram import Router
 from aiogram.filters import Command, BaseFilter
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 from bot.config import load_config
+from bot.handlers.media import clear_active_naming_state
 
 class IsAdminFilter(BaseFilter):
     async def __call__(self, message: Message, **kwargs) -> bool:
@@ -15,9 +17,11 @@ router.message.filter(IsAdminFilter())
 
 
 @router.message(Command("users"))
-async def cmd_users(message: Message) -> None:
+async def cmd_users(message: Message, state: FSMContext | None = None) -> None:
     """Show list of all users."""
     from bot.database.db import get_db
+
+    await clear_active_naming_state(message.bot, state)
 
     db = get_db()
     users = await db.get_all_users()
@@ -46,9 +50,11 @@ async def cmd_users(message: Message) -> None:
 
 
 @router.message(Command("approve"))
-async def cmd_approve(message: Message) -> None:
+async def cmd_approve(message: Message, state: FSMContext | None = None) -> None:
     """Approve user by ID: /approve <user_id>."""
     from bot.database.db import get_db
+
+    await clear_active_naming_state(message.bot, state)
 
     parts = message.text.split()
     if len(parts) != 2:
@@ -80,9 +86,11 @@ async def cmd_approve(message: Message) -> None:
 
 
 @router.message(Command("revoke"))
-async def cmd_revoke(message: Message) -> None:
+async def cmd_revoke(message: Message, state: FSMContext | None = None) -> None:
     """Revoke user access: /revoke <user_id>."""
     from bot.database.db import get_db
+
+    await clear_active_naming_state(message.bot, state)
 
     parts = message.text.split()
     if len(parts) != 2:
@@ -106,9 +114,11 @@ async def cmd_revoke(message: Message) -> None:
 
 
 @router.message(Command("stats"))
-async def cmd_stats(message: Message, **kwargs) -> None:
+async def cmd_stats(message: Message, state: FSMContext | None = None, **kwargs) -> None:
     """Show bot usage statistics."""
     from bot.database.db import get_db
+
+    await clear_active_naming_state(message.bot, state)
 
     db = get_db()
     stats = await db.get_stats()

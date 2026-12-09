@@ -6,6 +6,19 @@ from bot.config import load_config
 from bot.database.db import get_db
 
 
+async def is_user_id_authorized(user_id: int, config=None) -> bool:
+    """Check if a Telegram user ID is authorized (admin or approved user)."""
+    if config is None:
+        config = load_config()
+
+    if user_id == config.bot.admin_id:
+        return True
+
+    db = get_db()
+    user = await db.get_user(user_id)
+    return bool(user and user["status"] == "approved")
+
+
 async def is_user_authorized(message: Message, config=None) -> bool:
     """Check if the user is authorized to use the bot.
 

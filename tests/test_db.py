@@ -49,6 +49,17 @@ async def test_init_is_idempotent_and_migrates_legacy_schema(tmp_path):
     await database.save_raw_text(1, "backfilled")
     assert await database.get_raw_text(1) == "backfilled"
 
+    # New speaker-naming columns are migrated and accessible on legacy rows
+    legacy_record = await database.get_transcription(1)
+    assert legacy_record["formatted_text"] is None
+    assert legacy_record["speaker_names"] == {}
+
+    await database.save_formatted_text(1, "🔵 Спикер 1 [00:00]\nПривет")
+    await database.save_speaker_names(1, {"1": "Иван <PM>"})
+    updated_record = await database.get_transcription(1)
+    assert updated_record["formatted_text"] == "🔵 Спикер 1 [00:00]\nПривет"
+    assert updated_record["speaker_names"] == {"1": "Иван <PM>"}
+
 
 async def test_user_lifecycle_and_llm_mode(db):
     await db.add_user(10, "bob", "Bob", status="pending")
@@ -117,13 +128,21 @@ async def test_cleanup_old_raw_texts_clears_expired_only_and_preserves_balance(d
     old_completed_id = await db.add_transcription(1, "old.mp3", "audio", 3600.0)
     await db.complete_transcription(old_completed_id, language="ru", speakers_count=2)
     await db.save_raw_text(old_completed_id, "expired completed transcript")
+    await db.save_formatted_text(old_completed_id, "expired formatted transcript")
+    await db.save_speaker_names(old_completed_id, {"1": "Иван", "2": "Мария"})
 
     old_uncompleted_id = await db.add_transcription(1, "stale.mp3", "audio", 600.0)
     await db.save_raw_text(old_uncompleted_id, "expired without completed_at")
 
+    old_formatted_only_id = await db.add_transcription(1, "fmt_only.mp3", "audio", 0.0)
+    await db.save_formatted_text(old_formatted_only_id, "formatted only without raw_text")
+    await db.save_speaker_names(old_formatted_only_id, {"1": "Ghost"})
+
     near_boundary_id = await db.add_transcription(1, "fresh.mp3", "audio", 1800.0)
     await db.complete_transcription(near_boundary_id, language="en", speakers_count=1)
     await db.save_raw_text(near_boundary_id, "still within 180 days")
+    await db.save_formatted_text(near_boundary_id, "fresh formatted transcript")
+    await db.save_speaker_names(near_boundary_id, {"1": "Alice"})
 
     # Bracket the 180-day cutoff: -181 days (expired) vs -179 days (retained), plus NULL completed_at
     async with aiosqlite.connect(db.db_path) as conn:
@@ -138,6 +157,11 @@ async def test_cleanup_old_raw_texts_clears_expired_only_and_preserves_balance(d
             (old_uncompleted_id,),
         )
         await conn.execute(
+            "UPDATE transcriptions SET created_at = datetime('now', '-181 days'), "
+            "completed_at = datetime('now', '-181 days') WHERE id = ?",
+            (old_formatted_only_id,),
+        )
+        await conn.execute(
             "UPDATE transcriptions SET created_at = datetime('now', '-179 days'), "
             "completed_at = datetime('now', '-179 days') WHERE id = ?",
             (near_boundary_id,),
@@ -146,12 +170,23 @@ async def test_cleanup_old_raw_texts_clears_expired_only_and_preserves_balance(d
 
     # Exercise the default retention_days=180 contract
     cleared = await db.cleanup_old_raw_texts()
-    assert cleared == 2
+    assert cleared == 3
 
-    # Expired texts are cleared; 179-day-old text stays intact
-    assert await db.get_raw_text(old_completed_id) is None
+    # Expired texts and speaker names (including raw_text=NULL rows) are cleared
+    old_record = await db.get_transcription(old_completed_id)
+    assert old_record["raw_text"] is None
+    assert old_record["formatted_text"] is None
+    assert old_record["speaker_names"] == {}
     assert await db.get_raw_text(old_uncompleted_id) is None
-    assert await db.get_raw_text(near_boundary_id) == "still within 180 days"
+
+    fmt_only_record = await db.get_transcription(old_formatted_only_id)
+    assert fmt_only_record["formatted_text"] is None
+    assert fmt_only_record["speaker_names"] == {}
+
+    fresh_record = await db.get_transcription(near_boundary_id)
+    assert fresh_record["raw_text"] == "still within 180 days"
+    assert fresh_record["formatted_text"] == "fresh formatted transcript"
+    assert fresh_record["speaker_names"] == {"1": "Alice"}
 
     # Running again is idempotent
     assert await db.cleanup_old_raw_texts() == 0
