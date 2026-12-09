@@ -9,9 +9,12 @@ import bot.services.transcriber as transcriber
 from bot.services.transcriber import (
     TranscriptionResult,
     Utterance,
+    apply_speaker_names,
+    extract_speaker_snippet,
     format_transcription,
     split_message,
     transcribe_audio,
+    validate_speaker_name,
 )
 
 
@@ -31,6 +34,12 @@ def test_split_message_hard_splits_long_line_without_newlines():
     text = "a" * 25
     parts = split_message(text, max_len=10)
     assert parts == ["a" * 10, "a" * 10, "a" * 5]
+
+
+def test_split_message_does_not_split_inside_html_entity():
+    text = "12345678&amp;tail"
+    parts = split_message(text, max_len=10)
+    assert parts == ["12345678", "&amp;tail"]
 
 
 def test_format_transcription_prefers_llm_text_and_localizes_russian():
@@ -195,3 +204,64 @@ def test_poll_transcript_raises_on_max_wait_timeout(monkeypatch):
 
     with pytest.raises(RuntimeError, match="не завершилась"):
         transcriber._sync_poll_transcript("aai-key", "tr-slow", max_wait_seconds=60)
+
+
+def test_apply_speaker_names_replaces_ru_en_respects_digit_boundary_and_html_mode():
+    canonical = (
+        "🔵 Спикер 1 [00:05]\nПривет!\n\n"
+        "🟢 Спикер 2 [00:12]\nОтвет.\n\n"
+        "🟢 Спикер 10 [01:00]\nДесятый участник.\n\n"
+        "📌 Краткое содержание:\nСпикер 1 и Speaker 10 обсудили план."
+    )
+    names = {"1": "Иван <PM> & Co"}
+
+    plain = apply_speaker_names(canonical, names, escape_html=False)
+    assert "🔵 Иван <PM> & Co [00:05]" in plain
+    assert "🟢 Спикер 2 [00:12]" in plain
+    assert "🟢 Спикер 10 [01:00]" in plain
+    assert "Иван <PM> & Co и Speaker 10 обсудили план." in plain
+
+    html_out = apply_speaker_names(canonical, names, escape_html=True)
+    assert "🔵 Иван &lt;PM&gt; &amp; Co [00:05]" in html_out
+    assert "🟢 Спикер 10 [01:00]" in html_out
+
+
+def test_apply_speaker_names_single_pass_avoids_chaining_and_backslash_errors():
+    canonical = "🔵 Спикер 1 [00:00]\nA\n\n🟢 Спикер 2 [00:05]\nB"
+    rendered = apply_speaker_names(canonical, {"1": "Спикер 2", "2": r"Мария \1"})
+    assert "🔵 Спикер 2 [00:00]" in rendered
+    assert r"🟢 Мария \1 [00:05]" in rendered
+
+
+def test_apply_speaker_names_ignores_newlines_and_compound_words():
+    text = "The speaker\n1. First item\nTurn down loudspeaker 1 please.\n🔵 Speaker 1 [00:00]\nHi"
+    rendered = apply_speaker_names(text, {"1": "Иван"})
+    assert "The speaker\n1. First item" in rendered
+    assert "loudspeaker 1" in rendered
+    assert "🔵 Иван [00:00]" in rendered
+
+
+def test_extract_speaker_snippet_gets_first_utterance_and_truncates():
+    raw_text = (
+        "🔵 Спикер 1 [00:00]\nПервая фраза " + ("очень длинного текста " * 8) + "\n\n"
+        "🟢 Speaker 2 [00:10]\nHello there!\n\n"
+        "🔵 Спикер 1 [00:20]\nВторая реплика не должна попасть."
+    )
+    s1 = extract_speaker_snippet(raw_text, 1, max_len=50)
+    assert s1 is not None
+    assert s1.startswith("Первая фраза")
+    assert s1.endswith("…")
+    assert len(s1) <= 50
+
+    assert extract_speaker_snippet(raw_text, 2, max_len=50) == "Hello there!"
+    assert extract_speaker_snippet(raw_text, 3, max_len=50) is None
+
+
+def test_validate_speaker_name_enforces_length_single_line_and_non_command():
+    assert validate_speaker_name("  Иван Петров  ") == ("Иван Петров", None)
+    assert validate_speaker_name("a" * 50) == ("a" * 50, None)
+
+    for bad in ("", "   ", "Иван\nПетров", "Иван\rПетров", "x" * 51, "/cancel", None):
+        cleaned, err = validate_speaker_name(bad)
+        assert cleaned is None
+        assert err is not None

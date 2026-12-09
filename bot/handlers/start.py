@@ -2,16 +2,20 @@
 
 from aiogram import Router, F
 from aiogram.filters import CommandStart, Command
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from bot.config import load_config
+from bot.handlers.media import clear_active_naming_state
 
 router = Router(name="start")
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, **kwargs) -> None:
+async def cmd_start(message: Message, state: FSMContext | None = None, **kwargs) -> None:
     """Handle /start command — show greeting and access request button."""
     from bot.database.db import get_db
+
+    await clear_active_naming_state(message.bot, state)
     
     config = kwargs.get("config") or load_config()
     db = get_db()
@@ -196,9 +200,11 @@ async def on_reject_user(callback: CallbackQuery, **kwargs) -> None:
 
 
 @router.message(Command("llmode"))
-async def cmd_llmode(message: Message, **kwargs) -> None:
+async def cmd_llmode(message: Message, state: FSMContext | None = None, **kwargs) -> None:
     """Toggle LLM mode between free and paid."""
     from bot.database.db import get_db
+
+    await clear_active_naming_state(message.bot, state)
     
     config = kwargs.get("config") or load_config()
     db = get_db()

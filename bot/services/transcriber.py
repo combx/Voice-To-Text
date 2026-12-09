@@ -5,7 +5,9 @@ Supports automatic language detection and speaker diarization.
 """
 
 import asyncio
+import html
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -299,7 +301,11 @@ def format_transcription(
 
 
 def split_message(text: str, max_len: int = 4096) -> list[str]:
-    """Split a long message into chunks that fit Telegram's limit."""
+    """Split a long message into chunks that fit Telegram's limit.
+
+    Prefers newline boundaries and avoids cutting inside an HTML entity
+    (e.g. &lt;, &gt;, &amp;) when hard-splitting a long line.
+    """
     if len(text) <= max_len:
         return [text]
 
@@ -311,6 +317,10 @@ def split_message(text: str, max_len: int = 4096) -> list[str]:
         cut = text.rfind("\n", 0, max_len)
         if cut <= 0:
             cut = max_len
+            # Step back if cut splits an HTML entity like &amp; or &lt;
+            amp = text.rfind("&", max(0, cut - 12), cut)
+            if amp > 0 and ";" not in text[amp:cut]:
+                cut = amp
         parts.append(text[:cut])
         text = text[cut:].lstrip("\n")
 
@@ -341,3 +351,117 @@ def _get_language_name(code: str) -> str:
     if not code:
         return "Не определён"
     return LANGUAGE_MAP.get(code, code)
+
+
+MAX_SPEAKER_NAME_LENGTH = 50
+_SPEAKER_LABEL_RE = re.compile(r"(?<!\w)(?:Спикер|Speaker)[ \t]+(\d+)(?!\d)", re.IGNORECASE)
+_SPEAKER_HEADER_LINE_RE = re.compile(
+    r"^[^\n]*?(?:Спикер|Speaker)\s+(\d+)(?!\d)\s*\[\d{2,}:\d{2}\]\s*$",
+    re.IGNORECASE,
+)
+
+
+def speaker_color_for_number(speaker_num: int) -> str:
+    """Return the color emoji corresponding to a 1-based speaker number."""
+    return SPEAKER_COLORS[(speaker_num - 1) % len(SPEAKER_COLORS)]
+
+
+def validate_speaker_name(raw_input: str | None) -> tuple[str | None, str | None]:
+    """Validate and normalize a user-supplied speaker name.
+
+    Returns (cleaned_name, None) on success or (None, error_message) on failure.
+    """
+    if raw_input is None:
+        return None, "❌ Введите текстовое имя спикера (до 50 символов, одной строкой)."
+
+    if "\n" in raw_input or "\r" in raw_input:
+        return None, "❌ Имя спикера должно быть в одну строку (без переносов)."
+
+    cleaned = raw_input.strip()
+    if not cleaned:
+        return None, "❌ Имя спикера не может быть пустым. Введите имя или нажмите «Пропустить»."
+
+    if cleaned.startswith("/"):
+        return None, "❌ Команды не могут использоваться как имя спикера."
+
+    if len(cleaned) > MAX_SPEAKER_NAME_LENGTH:
+        return (
+            None,
+            f"❌ Имя слишком длинное ({len(cleaned)} симв.). Максимум — {MAX_SPEAKER_NAME_LENGTH} символов.",
+        )
+
+    return cleaned, None
+
+
+def apply_speaker_names(
+    text: str,
+    speaker_names: dict[str, str] | None,
+    *,
+    escape_html: bool = False,
+) -> str:
+    """Deterministically replace 'Спикер N' / 'Speaker N' labels with assigned names.
+
+    Uses a single-pass regex with a trailing non-digit boundary (?!\\d) so
+    'Спикер 1' never corrupts 'Спикер 10' and sequential substitutions cannot
+    collide. When escape_html=True, escapes the rendered result for Telegram
+    ParseMode.HTML while leaving raw DB / .txt outputs unescaped.
+    """
+    if not text:
+        return ""
+
+    if speaker_names:
+        normalized = {
+            str(k): v
+            for k, v in speaker_names.items()
+            if isinstance(v, str) and v
+        }
+        if normalized:
+            text = _SPEAKER_LABEL_RE.sub(
+                lambda m: normalized.get(m.group(1), m.group(0)),
+                text,
+            )
+
+    if escape_html:
+        return html.escape(text, quote=False)
+    return text
+
+
+def extract_speaker_snippet(
+    raw_text: str | None,
+    speaker_num: int,
+    max_len: int = 100,
+) -> str | None:
+    """Extract a short quote of the speaker's first utterance from raw_text."""
+    if not raw_text:
+        return None
+
+    lines = raw_text.splitlines()
+    collecting = False
+    collected: list[str] = []
+
+    for line in lines:
+        header_match = _SPEAKER_HEADER_LINE_RE.match(line.strip())
+        if header_match:
+            if collecting:
+                break
+            if int(header_match.group(1)) == speaker_num:
+                collecting = True
+            continue
+
+        if collecting:
+            stripped = line.strip()
+            if not stripped:
+                if collected:
+                    break
+                continue
+            collected.append(stripped)
+
+    if not collected:
+        return None
+
+    snippet = " ".join(" ".join(collected).split())
+    if not snippet:
+        return None
+    if len(snippet) > max_len:
+        return snippet[: max_len - 1].rstrip() + "…"
+    return snippet
