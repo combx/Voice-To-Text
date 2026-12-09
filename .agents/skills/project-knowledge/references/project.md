@@ -32,6 +32,9 @@ summaries; the bot produces readable verbatim text plus a concise summary direct
 - **Media intake:** Telegram voice messages, video notes, audio, video, and supported documents.
 - **Speech-to-text & diarization:** Cloud transcription with speaker separation and automatic
   language detection.
+- **Post-transcription speaker naming:** Step-by-step dialog (for recordings with ≥2 speakers) to
+  replace generic speaker labels with real names deterministically across transcript body, summary,
+  `.txt` export, and subsequent Russian translation.
 - **Verbatim LLM formatting & summary:** Adds punctuation, paragraph breaks, and a concise summary
   without altering or dropping transcript words; supports per-user `paid` / `free` mode switching
   with automatic fallback to free models.

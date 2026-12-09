@@ -24,25 +24,28 @@ diarization out of the box.
 ## Project Structure & Components
 
 - [bot/main.py](../../../../bot/main.py) — Entrypoint: loads config, configures stdout logging,
-  initializes SQLite, runs startup and 24-hour periodic `raw_text` cleanup, wires `start`, `admin`,
-  and `media` routers, starts polling.
+  initializes SQLite, runs startup and 24-hour periodic retention cleanup, registers routers in
+  strict order (`start`, `admin`, then `media` **last** so `media`'s `waiting_for_name` catch-all
+  handlers never shadow command routers), and starts polling.
 - [bot/config.py](../../../../bot/config.py) — Loads environment variables into typed config
   dataclasses and defines fallback `DEFAULT_MODELS`.
 - [bot/database/db.py](../../../../bot/database/db.py) — Async SQLite wrapper singleton, schema
-  initialization and inline auto-migrations, usage stats, and local AssemblyAI balance estimation.
+  initialization and inline auto-migrations, transcript/speaker-name persistence, retention cleanup,
+  usage stats, and local AssemblyAI balance estimation.
 - [bot/handlers/start.py](../../../../bot/handlers/start.py) — `/start`, access-request and
-  admin approve/reject callbacks, and `/llmode` user toggle.
+  admin approve/reject callbacks, and `/llmode` user toggle (clearing active naming FSM on commands).
 - [bot/handlers/admin.py](../../../../bot/handlers/admin.py) — Admin-only filter and commands
-  (`/users`, `/approve`, `/revoke`, `/stats`).
+  (`/users`, `/approve`, `/revoke`, `/stats`, clearing active naming FSM on commands).
 - [bot/handlers/media.py](../../../../bot/handlers/media.py) — Handlers for voice, video notes,
-  video, audio, and documents; processing pipeline, 30s heartbeat, `.txt` export, and
-  `translate_{id}` callback.
-- [bot/services/auth.py](../../../../bot/services/auth.py) — Authorization check for media intake.
+  video, audio, and documents; processing pipeline, 30s heartbeat, `.txt` export, step-by-step
+  speaker-naming FSM/callbacks, and `translate_{id}` callback.
+- [bot/services/auth.py](../../../../bot/services/auth.py) — Authorization checks for media intake
+  and callback/FSM handlers.
 - [bot/services/audio.py](../../../../bot/services/audio.py) — Supported extensions, `ffprobe`
   duration probing, FFmpeg 16 kHz mono WAV extraction, and temp-file cleanup.
 - [bot/services/transcriber.py](../../../../bot/services/transcriber.py) — AssemblyAI upload,
-  transcript submission, polling, Telegram header/body rendering, message splitting, and RU/EN
-  localization strings.
+  transcript submission, polling, Telegram header/body rendering, speaker-name substitution/snippet/
+  validation helpers, HTML-safe message splitting, and RU/EN localization strings.
 - [bot/services/formatter.py](../../../../bot/services/formatter.py) — OpenRouter verbatim
   formatting, summary placement, Russian translation, free-model discovery, and live `/v1/credits`
   balance fetch.
@@ -67,11 +70,17 @@ diarization out of the box.
    `transcriptions` is updated with detected language, speaker count, and `raw_text`.
 6. OpenRouter formats `raw_text` verbatim with a summary (gracefully falling back to raw text on
    error or timeout).
-7. Bot sends chunked Telegram messages (≤4096 chars), attaches a Russian translation button when
-   detected language is not `ru`, and sends a `.txt` document if formatted output exceeds 4000 chars.
-8. Optional `translate_{id}` callback reads `raw_text` from SQLite and sends an LLM Russian
-   translation.
-9. Temporary media, WAV, and `.txt` files are removed in `finally` blocks.
+7. Bot persists canonical `formatted_text` in SQLite before sending chunked Telegram messages
+   (≤4096 chars), attaches inline buttons on the final chunk (`rename_start:{id}` when
+   `speakers_count >= 2`, `translate_{id}` when language ≠ `ru`), and sends a `.txt` document if
+   formatted output exceeds 4000 chars.
+8. Optional speaker-naming flow (`rename_start:{id}`) collects names step-by-step via in-memory
+   `aiogram` FSM, persists `speaker_names` JSON in SQLite, renders updated output deterministically
+   from canonical `formatted_text` (or legacy `raw_text`), and sends new chunked messages (+ `.txt`
+   if >4000 chars).
+9. Optional `translate_{id}` callback reads `raw_text` from SQLite, substitutes any saved
+   `speaker_names` before calling OpenRouter, and sends an HTML-escaped Russian translation.
+10. Temporary media, WAV, and `.txt` files are removed in `finally` blocks.
 
 ## Data Model
 
@@ -81,7 +90,8 @@ SQLite file: `data/bot.db` (mounted persistently via `./data:/app/data`).
   `rejected`), `llm_mode` (`paid` | `free`, default `paid`), `created_at`.
 - **`transcriptions`**: `id` (PK), `user_id` (FK → `users.user_id`), `file_name`, `file_type`,
   `duration_seconds`, `language`, `speakers_count`, `status` (`processing` | `completed` |
-  `failed`), `created_at`, `completed_at`, `raw_text`. Indexed on `status`.
+  `failed`), `created_at`, `completed_at`, `raw_text`, `formatted_text`, `speaker_names` (JSON map
+  of speaker number → display name). Indexed on `status`.
 
 **Schema evolution:** No DB engine migration is planned. Incremental column additions use
 idempotent `ALTER TABLE` statements inside `Database.init()` on startup.
@@ -96,9 +106,10 @@ idempotent `ALTER TABLE` statements inside `Database.init()` on startup.
   in local `.env` (git-ignored) and must never be committed or logged.
 - **User media & retention:** Audio leaves the host to AssemblyAI and transcript text leaves the
   host to OpenRouter. Temporary audio files are deleted immediately after processing. Local
-  retention for stored transcript text (`raw_text` in `data/bot.db`) is **180 days (6 months)**,
-  enforced automatically on bot startup and every 24 hours via `Database.cleanup_old_raw_texts()`
+  retention for stored transcript text and speaker names (`raw_text`, `formatted_text`,
+  `speaker_names` in `data/bot.db`) is **180 days (6 months)**, enforced automatically on bot
+  startup and every 24 hours via `Database.cleanup_old_raw_texts()`
   ([bot/database/db.py](../../../../bot/database/db.py),
-  [bot/main.py](../../../../bot/main.py)). Cleanup clears only `raw_text` while keeping
+  [bot/main.py](../../../../bot/main.py)). Cleanup clears only those text/PII columns while keeping
   `transcriptions` rows intact so `/stats` and the local AssemblyAI balance guard keep accurate
   `duration_seconds` totals.
