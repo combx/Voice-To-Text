@@ -1,0 +1,176 @@
+# User-spec planning interview
+# Questions and answers are preserved verbatim. Topic fields track what is known and still open.
+
+interview_metadata:
+  started: "2026-12-09T08:56:48Z"
+  last_updated: "2026-12-09T11:33:17Z"
+  status: "in_progress"  # in_progress | completed
+  can_resume: true
+
+conversation_history:
+  - asked_at: "2026-12-09 08:56:48"
+    topic_keys: ["feature_name", "feature_description", "work_type"]
+    agent_questions: |
+      Initial request from backlog selection and split agreement: plan `speaker-naming` first (separate from sibling `meeting-action-items`).
+    user_answer: |
+      1. разделяем и начинай с первой.
+      2. удаляй с беклога и обновляй контекст.
+      Работаем.
+  - asked_at: "2026-12-09 09:00:19"
+    topic_keys: ["feature_description", "scope_boundaries", "user_stories", "constraints", "ui_ux_requirements"]
+    agent_questions: |
+      1. Когда показывать кнопку («Назвать спикеров» только >=2 или >=1) и как удобнее вводить имена (Вариант A одним сообщением vs Вариант B пошагово)?
+      2. Как обновлять результат в чате (редактировать на месте vs присылать заново, обновлять .txt, детерминированная замена без LLM, подстановка имён при переводе)?
+      3. Повторное переименование и хранение в SQLite (в пределах 180 дней, только в рамках одной расшифровки)?
+      4. Отображение (цветной эмодзи + таймкод) и отмена/сброс при новом голосовом или команде?
+    user_answer: |
+      Назвать спикеров» только когда спикеров ≥ 2.
+  - asked_at: "2026-12-09 09:02:14"
+    topic_keys: ["feature_description", "scope_boundaries", "constraints", "user_stories", "ui_ux_requirements"]
+    agent_questions: |
+      Continuation of Batch 1 answers (input UX, deterministic replacement, per-transcription scope, display format).
+    user_answer: |
+      бот спрашивает по очереди «Кто 🔵 Спикер 1?» (с кнопкой «Пропустить»).
+      Замену в тексте и саммари делаем мгновенной и бесплатной.
+      Имена действуют только в рамках одной конкретной расшифровки.
+       В обновлённом тексте сохраняем цветной эмодзи и таймкод — например, 🔵 Иван [00:05]
+  - asked_at: "2026-12-09 11:33:17"
+    topic_keys: ["user_stories", "edge_cases", "error_scenarios", "ui_ux_requirements", "risks", "technical_decisions", "data_requirements", "integration_points", "verification_strategy"]
+    agent_questions: |
+      1. Как отдавать обновлённый текст (и .txt): присылать новым сообщением (с разбивкой <=4096 + обновлённый .txt при >4000) с кнопками под последним сообщением, вместо редактирования старых сообщений на месте?
+      2. Подсказка цитатой и повторное переименование: показывать первую реплику спикера (до ~100 символов) в вопросе «Кто 🔵 Спикер 1?»; разрешать повторное переименование, храня базовый отформатированный текст и словарь имён в SQLite с той же 180-дневной автоочисткой, и при повторном запуске показывать текущее имя с возможностью оставить кнопкой «Пропустить»?
+      3. Перевод на русский и отмена/прерывание: при нажатии «🇷🇺 Перевести на русский» подставлять сохранённые имена в текст перед переводом; в диалоге добавить кнопку «❌ Отмена», а при отправке нового голосового/файла или команды (/start, /stats, /llmode) автоматически сбрасывать режим именования и обрабатывать новое сообщение?
+      4. Валидация ввода и граничные случаи: ограничить имя до 50 символов (одна строка, непустое); если пропущены все спикеры без изменений — завершать коротким «Имена не изменены» без повторной отправки расшифровки; если расшифровке >180 дней и текст очищен — отвечать, что текст удалён по сроку хранения?
+    user_answer: |
+      все верно, согласен со всеми твоими предложениями
+
+general_understanding:
+  feature_name:
+    score: 95
+    value: "Speaker Naming (Именование спикеров)"
+    gaps: []
+    required: true
+
+  feature_description:
+    score: 95
+    value: "Post-transcription speaker naming for multi-speaker transcripts (speakers_count >= 2). Users click an inline button ('🏷 Назвать спикеров' / '🏷 Изменить имена') to enter a step-by-step dialog ('Кто 🔵 Спикер 1?' with a ~100-char quote snippet, 'Пропустить', and '❌ Отмена'). Upon completion, the bot performs instant, free deterministic replacement of speaker labels in both transcript body and summary (preserving color emoji and [MM:SS] timestamp, e.g., '🔵 Иван [00:05]'), persists the mapping in SQLite within the 180-day retention window, sends the updated transcript as new chunked Telegram message(s) plus a fresh .txt document when >4000 chars, supports re-renaming, and feeds saved names into on-demand Russian translation."
+    gaps: []
+    required: true
+
+  work_type:
+    score: 95
+    value: "feature"
+    gaps: []
+    required: true
+
+  user_problem:
+    score: 90
+    value: "Multi-speaker call recordings use anonymous labels ('Спикер 1', 'Спикер 2'), making transcripts harder to scan, share with colleagues, or follow in summaries and translations. Assigning real names instantly without extra LLM cost makes call transcripts readable and immediately usable."
+    gaps: []
+    required: true
+
+  target_users:
+    score: 90
+    value: "Authorized VoiceToText Bot users (author and approved colleagues)."
+    gaps: []
+    required: false
+
+  constraints:
+    score: 90
+    value: "Instant, free deterministic replacement (no extra LLM call for renaming); per-transcription scope only (no cross-file voice recognition or global contact dictionary); Telegram 4096-char message limit (handled by sending new chunked messages rather than editing in place); global ParseMode.HTML requires HTML-escaping user names in Telegram output only (not in DB or .txt); speaker name input capped at 50 chars, single-line, non-empty; 180-day retention cleanup must also clear newly persisted formatted_text and speaker_names while keeping transcriptions rows and duration_seconds intact; single-container aiogram 3 + SQLite stack (no new external dependencies or Redis)."
+    gaps: []
+    required: true
+
+  scope_boundaries:
+    score: 95
+    value: "In scope: post-transcription speaker naming when speakers_count >= 2; step-by-step dialog with speaker quote snippet, Skip, Cancel, and auto-cancel on new command/media; instant free deterministic label replacement in transcript and summary; sending updated output as new message(s) + .txt (>4000 chars); SQLite persistence of canonical formatted_text and speaker_names with 180-day cleanup; re-renaming; substituting saved names into on-demand Russian translation; authorization and ownership checks on naming/translation callbacks. Out of scope: single-speaker transcripts (speakers_count < 2), in-place editing of old Telegram messages, LLM re-summarization on rename, inflected Russian case rewriting inside summaries (acknowledged limitation of deterministic replacement), cross-file voice identification or global speaker directory, sibling meeting-action-items (separate spec), /history, user settings menu, manual language selection."
+    gaps: []
+    required: true
+
+user_experience:
+  user_stories:
+    score: 95
+    value: "1) Trigger: After a completed transcription with speakers_count >= 2, the last Telegram output chunk includes an inline button '🏷 Назвать спикеров' (alongside '🇷🇺 Перевести на русский' when language != 'ru'). 2) Start dialog: Clicking the button checks authorization, ownership (owner or admin), and non-expired stored text, then starts a step-by-step FSM flow starting at Speaker 1. 3) Prompt per speaker: Bot shows emoji + label (e.g., 'Кто 🔵 Спикер 1?'), current assigned name if re-renaming, a short quote snippet (up to ~100 chars from that speaker's first utterance), and inline buttons '⏭ Пропустить' and '❌ Отмена'. 4) Name input or Skip: User sends a single-line text name (1-50 chars) or clicks 'Пропустить' (keeps existing name if re-renaming, or default label); bot advances to Speaker 2..N. 5) Completion: If at least one name changed, bot saves speaker_names JSON to SQLite, renders the updated transcript from canonical formatted_text preserving emoji & [MM:SS] timestamps, sends new chunked Telegram message(s) (<=4096 chars, HTML-escaped) with buttons ('🏷 Изменить имена' and, if lang != 'ru', '🇷🇺 Перевести на русский') on the last chunk, plus a new .txt file (unescaped) when >4000 chars. If all speakers were skipped with no changes, bot replies 'Имена не изменены' without resending the transcript. 6) Cancel / Interrupt: Clicking '❌ Отмена' exits FSM with no DB changes. Sending a command (/start, /stats, /llmode, etc.) or a new media file clears the active naming state and processes the new command/media normally. 7) Re-renaming: Clicking '🏷 Изменить имена' re-runs the flow from Speaker 1, showing current names and allowing updates or skipping. 8) Translation integration: Clicking '🇷🇺 Перевести на русский' applies saved speaker_names to raw_text before calling OpenRouter so the Russian translation and summary use real names."
+    gaps: []
+    required: true
+
+  edge_cases:
+    score: 90
+    value: "- Partial naming (e.g., naming Speaker 1 and skipping Speaker 2): only named speakers are replaced; others keep 'Спикер N'/'Speaker N'. - All speakers skipped with no changes: reply 'Имена не изменены' without resending transcript or .txt. - >9 speakers (10+): regex uses trailing non-digit boundary (?!\\d) so 'Спикер 1' never corrupts 'Спикер 10'; color emoji cycles via % 8 as today. - Special HTML chars in names (<, >, &): escaped with html.escape(..., quote=False) for Telegram HTML messages only, stored/exported raw in SQLite and .txt. - Empty/whitespace, multiline, or >50-char name: rejected with a concise Russian validation hint while staying on the same speaker step. - Clicking '🏷 Назвать спикеров' on transcription B while mid-dialog for transcription A: replaces active FSM state cleanly for B without saving partial draft for A. - Legacy pre-feature transcriptions (have raw_text, formatted_text is NULL): fall back to raw_text cleanly if still within retention. - Expired transcription (>180 days, text cleared by cleanup): bot informs user that the transcript text expired due to the 180-day retention policy. - Container restart mid-dialog (MemoryStorage cleared): clicking stale Skip/Cancel callback replies that the naming session expired and instructs user to click '🏷 Назвать спикеров' again. - Inflected Russian speaker mentions in LLM summaries (e.g., 'Спикера 1', 'Спикеру 2'): acknowledged limitation of zero-LLM deterministic replacement; exact nominative 'Спикер N'/'Speaker N' forms are replaced."
+    gaps: []
+    required: true
+
+  error_scenarios:
+    score: 90
+    value: "- Unauthorized/revoked user or non-owner clicking rename/translate callback: rejected with alert ('У вас нет доступа'), no state change or data leak. - Malformed or missing transcription_id in callback_data: handled gracefully with alert without raising unhandled exception. - Missing/expired transcript text in SQLite: clear Russian message explaining transcript text is unavailable/expired (180-day retention). - Invalid name input (empty, multiline, >50 chars): bot explains the rule and waits for a valid name on the same speaker step. - Stale FSM callback after restart or cancel: callback answered cleanly advising user to press '🏷 Назвать спикеров' again. - Unexpected Telegram send error while delivering updated chunks: logged and surfaced cleanly without leaving dangling FSM state."
+    gaps: []
+    required: true
+
+  verification_strategy:
+    score: 90
+    value: "Automated pytest suite (no live Telegram/OpenRouter/AssemblyAI calls): 1) Unit tests for deterministic speaker label substitution (RU/EN labels, trailing digit boundary for Speaker 1 vs 10, non-destructive re-renaming from canonical text, HTML escaping for Telegram vs raw for .txt, quote snippet extraction ~100 chars, name validation <=50 chars/single-line/non-empty). 2) Real temp SQLite integration tests for Database.init() additive columns (formatted_text, speaker_names), get_transcription/save_speaker_names, and 180-day cleanup clearing raw_text + formatted_text + speaker_names while keeping duration_seconds intact for /stats and get_balance(). 3) Handler/FSM tests with mocked aiogram objects covering button visibility (speakers_count >= 2 vs < 2), step-by-step naming + Skip + all-skipped no-resend + Cancel + interrupt by command/media + expired text + authorization/ownership rejection + translate callback substituting saved speaker names. 4) Manual smoke check in Telegram on a real multi-speaker audio file (rename, skip, re-rename, .txt if >4000 chars, and translation on non-RU multi-speaker audio)."
+    gaps: []
+    required: true
+
+  ui_ux_requirements:
+    score: 90
+    value: "Russian-first bot prompts and buttons: '🏷 Назвать спикеров' (initial) / '🏷 Изменить имена' (after naming), '⏭ Пропустить', '❌ Отмена'. Prompt format: 'Кто 🔵 Спикер 1?' + optional '(сейчас: Иван)' + quote line '💬 «...»' (up to ~100 chars). Updated transcript preserves speaker color emoji and [MM:SS] timestamp ('🔵 Иван [00:05]'). Buttons on last chunk combine cleanly with '🇷🇺 Перевести на русский' when language != 'ru'."
+    gaps: []
+    required: false
+
+  risks:
+    score: 90
+    value: "- HTML parsing failures (TelegramBadRequest) from <, >, & in user-supplied names -> mitigated by escaping only at Telegram HTML render boundary while keeping DB and .txt raw. - Substring collision ('Спикер 1' vs 'Спикер 10') and destructive re-renaming -> mitigated by storing canonical formatted_text + speaker_names JSON and applying regex with (?!\\d) boundary on render. - Unintended retention of PII (speaker names / formatted_text) past 180 days -> mitigated by extending cleanup_old_raw_texts() to clear formatted_text and speaker_names alongside raw_text. - Active FSM state blocking commands/media -> mitigated by clearing FSM state when commands or new media arrive. - Container restart clearing MemoryStorage FSM -> mitigated by graceful stale-callback recovery message. - Inflected Russian forms in LLM summary not matching exact 'Спикер N' -> accepted limitation of deterministic zero-LLM replacement."
+    gaps: []
+    required: true
+
+  technical_decisions:
+    score: 90
+    value: "- Send updated transcript as new chunked message(s) (+ .txt if >4000 chars) rather than editing original messages in place; rejected in-place editing because longer names can overflow Telegram's 4096-char limit, old messages (>48h) fail to edit, and .txt files cannot be attached via edit_text. - Store canonical formatted_text + speaker_names JSON on transcriptions table via inline ALTER TABLE; rejected destructive overwriting of text so re-renaming stays idempotent and safe. - Use aiogram 3 MemoryStorage FSM (already created by Dispatcher()) with auto-clear on commands/media and graceful stale-callback message; rejected adding Redis or a separate DB FSM table as unnecessary complexity for a small private bot. - Apply saved speaker_names to raw_text before calling OpenRouter in translate_{id} so translated text and Russian summary naturally use real names."
+    gaps: []
+    required: false
+
+  deploy_approach:
+    score: 90
+    value: "Standard SDD deploy on dev -> pytest & CI green -> merge to main on user approval -> docker compose up -d --build on home machine. Additive SQLite columns auto-migrate on startup in Database.init(). No new env vars or dependencies."
+    gaps: []
+    required: false
+
+  manual_user_actions:
+    score: 90
+    value: "None beyond standard container rebuild on deploy and live Telegram smoke check."
+    gaps: []
+    required: false
+
+integration:
+  integration_points:
+    score: 95
+    value: "- bot/handlers/media.py: persist formatted_text in _process_media; attach '🏷 Назвать спикеров' button when speakers_count >= 2 alongside translation button; add FSM states/callbacks/text handler for step-by-step naming; clear active naming FSM state on incoming media; apply saved speaker_names in handle_translate_callback; add callback authorization & ownership guard. - bot/handlers/start.py & bot/handlers/admin.py: ensure commands clear active naming FSM state before handling. - bot/database/db.py: add formatted_text and speaker_names columns via inline ALTER TABLE; add save_formatted_text, get_transcription, save_speaker_names; extend cleanup_old_raw_texts(180) to also clear formatted_text and speaker_names. - bot/services/transcriber.py (or dedicated helper): deterministic speaker label substitution, quote snippet extraction from raw_text, HTML-safe rendering for Telegram vs plain text for .txt."
+    gaps: []
+    required: true
+
+  dependencies:
+    score: 90
+    value: "No new external libraries: uses existing aiogram>=3.4.0 (FSM, InlineKeyboardBuilder), aiosqlite>=0.19.0, Python stdlib (json, re, html)."
+    gaps: []
+    required: false
+
+  technical_constraints:
+    score: 90
+    value: "Telegram Bot API: 4096-char message limit, 64-byte callback_data limit (e.g., rename_{id}, rename_skip, rename_cancel are well within 64 bytes), global ParseMode.HTML. SQLite: additive columns only, preserve transcriptions rows/duration_seconds during 180-day cleanup."
+    gaps: []
+    required: false
+
+  data_requirements:
+    score: 90
+    value: "Extend transcriptions table in data/bot.db with formatted_text TEXT (canonical rendered transcript before speaker substitution) and speaker_names TEXT (JSON object mapping speaker number string -> user-assigned name, e.g. '{\"1\": \"Иван\"}'). Both cleared to NULL after 180 days by cleanup_old_raw_texts()."
+    gaps: []
+    required: false
+
+  migration_needs:
+    score: 90
+    value: "Idempotent inline ALTER TABLE transcriptions ADD COLUMN formatted_text TEXT and ADD COLUMN speaker_names TEXT in Database.init(). Backward-compatible with existing data/bot.db; pre-existing rows have NULL formatted_text (fall back to raw_text if within 180 days) and NULL speaker_names."
+    gaps: []
+    required: false
+
+notes: "Split from dual UX request; sibling spec initialized at work/meeting-action-items/. Code research completed in work/speaker-naming/code-research.md."
