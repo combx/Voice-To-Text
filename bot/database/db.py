@@ -188,6 +188,26 @@ class Database:
                 row = await cursor.fetchone()
                 return row[0] if row else None
 
+    async def cleanup_old_raw_texts(self, retention_days: int = 180) -> int:
+        """Clear stored raw_text older than retention_days while preserving row metadata.
+
+        Keeping transcription rows intact preserves duration_seconds totals used by
+        get_stats() and get_balance().
+        """
+        if retention_days < 1:
+            raise ValueError("retention_days must be at least 1")
+
+        modifier = f"-{retention_days} days"
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "UPDATE transcriptions SET raw_text = NULL "
+                "WHERE raw_text IS NOT NULL "
+                "AND COALESCE(completed_at, created_at) < datetime('now', ?)",
+                (modifier,),
+            )
+            await db.commit()
+            return cursor.rowcount
+
     async def get_stats(self) -> dict:
         """Get bot usage statistics."""
         async with aiosqlite.connect(self.db_path) as db:

@@ -5,11 +5,14 @@
 - **Environment:** Single production instance running on the author's home machine via Docker
   Compose ([Dockerfile](../../../../Dockerfile),
   [docker-compose.yml](../../../../docker-compose.yml)).
-- **Container:** `voicetotext-bot` (`restart: unless-stopped`, `network_mode: host`,
-  `TZ=Europe/Moscow`). Build context excludes secrets, DB files, backups, and tests via
-  [.dockerignore](../../../../.dockerignore).
-- **Mounts:** `./bot:/app/bot` (source code) and `./data:/app/data` (persistent SQLite `bot.db`).
-- **Networking:** No special VPN or proxy workarounds are currently required.
+- **Container:** `voicetotext-bot` (`restart: unless-stopped`, non-root `appuser` UID/GID
+  `1000:1000`, `no-new-privileges:true`, default Docker bridge network, `TZ=Europe/Moscow`,
+  `json-file` log rotation `10m` × `3`). Only `bot/` is copied into the image (owned by `root:root`,
+  read-only for `appuser`, `PYTHONDONTWRITEBYTECODE=1`), and [.dockerignore](../../../../.dockerignore)
+  excludes secrets, DB files, backups, tests, and local media from the build context.
+- **Mounts:** `./data:/app/data` only (persistent SQLite `bot.db`). `data/.gitkeep` is tracked in
+  Git so fresh checkouts inherit host-user ownership rather than Docker creating `./data` as `root`.
+- **Networking:** Default Docker bridge network; no special VPN or proxy workarounds are required.
 
 ## Configuration Names
 
@@ -47,11 +50,10 @@ Runtime configuration is loaded from `.env` (see [.env.example](../../../../.env
   self-contained `DELETE` journal mode, verifies `PRAGMA integrity_check`, atomically moves it into
   `./backups/` (anchored to repository root), and prunes older managed backups keeping the 14 most
   recent copies by default (`--keep 14`).
-- **Scheduling:** Intended to run daily via host `cron` on the home machine (e.g.
-  `0 3 * * * /usr/bin/python3 /path/to/Voice-To-Text/scripts/backup_db.py`). Because the container
-  currently runs as `root`, ensure the cron/restore operator has read/write permissions on `./data`
-  (hardening the container to non-root is tracked in [backlog.md](../../../../backlog.md)).
+- **Scheduling:** Runs daily at `03:00` via host `cron` for user `dev` (`UID/GID 1000`), logging to
+  `backups/backup.log`. Always run `scripts/backup_db.py` (backup and `--restore`) as the non-root
+  host user owning `./data` (never via `sudo`) so `data/bot.db` remains writable by `appuser`.
 - **Recovery:** Stop `voicetotext-bot`, run
-  `python3 scripts/backup_db.py --restore backups/<backup_file>.db` (which verifies integrity,
-  replaces `data/bot.db` atomically, and removes stale `-wal`/`-shm`/`-journal` sidecars), then
-  restart `voicetotext-bot`.
+  `python3 scripts/backup_db.py --restore backups/<backup_file>.db` as the UID `1000` host user
+  (which verifies integrity, replaces `data/bot.db` atomically, and removes stale
+  `-wal`/`-shm`/`-journal` sidecars), then restart `voicetotext-bot`.

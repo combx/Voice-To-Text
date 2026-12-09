@@ -49,8 +49,7 @@ summaries; the bot produces readable verbatim text plus a concise summary direct
   full audio transcription and formatting). A previous YouTube integration was removed in commit
   `4dea085` due to cookies-handling complexity; any new design must address that reliability risk.
 - **Deferred work:** Tracked in [backlog.md](../../../../backlog.md) (additional video link sources,
-  Telegram >20 MB limit bypass, 6-month `raw_text` retention cleanup, Docker container hardening,
-  and v2/v3 ideas from `CONCEPT.md`).
+  Telegram >20 MB limit bypass, and v2/v3 ideas from `CONCEPT.md`).
 
 ## Scope Boundaries
 

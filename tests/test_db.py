@@ -109,3 +109,65 @@ async def test_balance_clamps_to_zero_when_overspent(db):
     assert balance["spent"] == 5.0
     assert balance["remaining"] == 0
     assert balance["hours_remaining"] == 0.0
+
+
+async def test_cleanup_old_raw_texts_clears_expired_only_and_preserves_balance(db):
+    await db.add_user(1, "u1", "User One", status="approved")
+
+    old_completed_id = await db.add_transcription(1, "old.mp3", "audio", 3600.0)
+    await db.complete_transcription(old_completed_id, language="ru", speakers_count=2)
+    await db.save_raw_text(old_completed_id, "expired completed transcript")
+
+    old_uncompleted_id = await db.add_transcription(1, "stale.mp3", "audio", 600.0)
+    await db.save_raw_text(old_uncompleted_id, "expired without completed_at")
+
+    near_boundary_id = await db.add_transcription(1, "fresh.mp3", "audio", 1800.0)
+    await db.complete_transcription(near_boundary_id, language="en", speakers_count=1)
+    await db.save_raw_text(near_boundary_id, "still within 180 days")
+
+    # Bracket the 180-day cutoff: -181 days (expired) vs -179 days (retained), plus NULL completed_at
+    async with aiosqlite.connect(db.db_path) as conn:
+        await conn.execute(
+            "UPDATE transcriptions SET created_at = datetime('now', '-185 days'), "
+            "completed_at = datetime('now', '-181 days') WHERE id = ?",
+            (old_completed_id,),
+        )
+        await conn.execute(
+            "UPDATE transcriptions SET created_at = datetime('now', '-181 days'), "
+            "completed_at = NULL WHERE id = ?",
+            (old_uncompleted_id,),
+        )
+        await conn.execute(
+            "UPDATE transcriptions SET created_at = datetime('now', '-179 days'), "
+            "completed_at = datetime('now', '-179 days') WHERE id = ?",
+            (near_boundary_id,),
+        )
+        await conn.commit()
+
+    # Exercise the default retention_days=180 contract
+    cleared = await db.cleanup_old_raw_texts()
+    assert cleared == 2
+
+    # Expired texts are cleared; 179-day-old text stays intact
+    assert await db.get_raw_text(old_completed_id) is None
+    assert await db.get_raw_text(old_uncompleted_id) is None
+    assert await db.get_raw_text(near_boundary_id) == "still within 180 days"
+
+    # Running again is idempotent
+    assert await db.cleanup_old_raw_texts() == 0
+
+    # Rows and completed durations remain intact for stats and AssemblyAI balance
+    stats = await db.get_stats()
+    assert stats["total_transcriptions"] == 2
+    assert stats["total_duration"] == 5400.0
+
+    balance = await db.get_balance(initial_balance=50.0, rate_per_hour=0.17)
+    assert balance["hours_used"] == 1.5
+    assert balance["spent"] == 0.26
+
+
+async def test_cleanup_old_raw_texts_rejects_non_positive_retention(db):
+    with pytest.raises(ValueError, match="retention_days"):
+        await db.cleanup_old_raw_texts(retention_days=0)
+    with pytest.raises(ValueError, match="retention_days"):
+        await db.cleanup_old_raw_texts(retention_days=-5)

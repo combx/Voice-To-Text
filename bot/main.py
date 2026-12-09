@@ -1,6 +1,7 @@
 """Main entry point for the VoiceToText Telegram bot."""
 
 import asyncio
+import contextlib
 import logging
 import sys
 
@@ -9,7 +10,33 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
 from bot.config import load_config
-from bot.database.db import get_db
+from bot.database.db import Database, get_db
+
+RAW_TEXT_RETENTION_DAYS = 180
+CLEANUP_INTERVAL_SECONDS = 86400
+
+
+async def _periodic_raw_text_cleanup(
+    db: Database,
+    retention_days: int = RAW_TEXT_RETENTION_DAYS,
+    interval_seconds: float = CLEANUP_INTERVAL_SECONDS,
+) -> None:
+    """Periodically clear expired raw_text values from SQLite."""
+    logger = logging.getLogger(__name__)
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            cleared = await db.cleanup_old_raw_texts(retention_days)
+            if cleared:
+                logger.info(
+                    "Cleared %d expired raw_text record(s) (>%d days)",
+                    cleared,
+                    retention_days,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Periodic raw_text cleanup failed")
 
 
 async def main() -> None:
@@ -33,6 +60,14 @@ async def main() -> None:
     await db.init()
     logger.info("Database initialized")
 
+    cleared = await db.cleanup_old_raw_texts(RAW_TEXT_RETENTION_DAYS)
+    if cleared:
+        logger.info(
+            "Cleared %d expired raw_text record(s) (>%d days) on startup",
+            cleared,
+            RAW_TEXT_RETENTION_DAYS,
+        )
+
     from aiogram.client.session.aiohttp import AiohttpSession
 
     # Session with 5-minute timeout for large files
@@ -53,11 +88,16 @@ async def main() -> None:
     dp.include_router(admin.router)
     dp.include_router(media.router)
 
+    cleanup_task = asyncio.create_task(_periodic_raw_text_cleanup(db))
+
     # Start polling
     logger.info("Bot starting...")
     try:
         await dp.start_polling(bot)
     finally:
+        cleanup_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cleanup_task
         await bot.session.close()
 
 

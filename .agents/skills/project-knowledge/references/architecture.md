@@ -24,7 +24,8 @@ diarization out of the box.
 ## Project Structure & Components
 
 - [bot/main.py](../../../../bot/main.py) — Entrypoint: loads config, configures stdout logging,
-  initializes SQLite, wires `start`, `admin`, and `media` routers, starts polling.
+  initializes SQLite, runs startup and 24-hour periodic `raw_text` cleanup, wires `start`, `admin`,
+  and `media` routers, starts polling.
 - [bot/config.py](../../../../bot/config.py) — Loads environment variables into typed config
   dataclasses and defines fallback `DEFAULT_MODELS`.
 - [bot/database/db.py](../../../../bot/database/db.py) — Async SQLite wrapper singleton, schema
@@ -94,10 +95,10 @@ idempotent `ALTER TABLE` statements inside `Database.init()` on startup.
 - **Secrets:** `BOT_TOKEN`, `ADMIN_ID`, `ASSEMBLYAI_API_KEY`, and `OPENROUTER_API_KEY` live strictly
   in local `.env` (git-ignored) and must never be committed or logged.
 - **User media & retention:** Audio leaves the host to AssemblyAI and transcript text leaves the
-  host to OpenRouter. Temporary audio files are deleted immediately after processing. Agreed local
-  retention policy for stored transcript text (`raw_text` in `data/bot.db`) is **6 months**
-  (automated cleanup is not yet implemented and is tracked in [backlog.md](../../../../backlog.md)).
-  Cleanup must clear `raw_text` rather than deleting `transcriptions` rows, because `/stats` and
-  the local AssemblyAI balance guard sum `duration_seconds` across completed rows
-  ([bot/database/db.py](../../../../bot/database/db.py)); deleting rows requires storing cumulative
-  completed duration separately first.
+  host to OpenRouter. Temporary audio files are deleted immediately after processing. Local
+  retention for stored transcript text (`raw_text` in `data/bot.db`) is **180 days (6 months)**,
+  enforced automatically on bot startup and every 24 hours via `Database.cleanup_old_raw_texts()`
+  ([bot/database/db.py](../../../../bot/database/db.py),
+  [bot/main.py](../../../../bot/main.py)). Cleanup clears only `raw_text` while keeping
+  `transcriptions` rows intact so `/stats` and the local AssemblyAI balance guard keep accurate
+  `duration_seconds` totals.
