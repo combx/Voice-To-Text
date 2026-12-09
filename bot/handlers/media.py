@@ -10,6 +10,7 @@ from bot.services.auth import is_user_authorized
 from bot.services.audio import (
     extract_audio,
     get_audio_duration,
+    get_file_type,
     format_duration,
     is_supported_format,
     cleanup_temp_file,
