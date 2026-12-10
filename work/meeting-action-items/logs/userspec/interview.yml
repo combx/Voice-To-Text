@@ -3,7 +3,7 @@
 
 interview_metadata:
   started: "2026-12-09 13:39:03"
-  last_updated: "2026-12-10 11:42:53"
+  last_updated: "2026-12-10 12:14:56"
   status: "in_progress"  # in_progress | completed
   can_resume: true
 
@@ -116,6 +116,20 @@ conversation_history:
       Утверждаешь это правило?
     user_answer: |
       да, работай
+  - asked_at: "2026-12-10 11:55:00"
+    topic_keys: ["user_stories", "edge_cases", "error_scenarios", "ui_ux_requirements", "risks", "technical_decisions", "data_requirements"]
+    agent_questions: |
+      Подтверждение 8 правок по итогам раунда 1 валидации (userspec-quality-validator + userspec-adequacy-validator):
+      1. Контракт JSON от OpenRouter: в §1 валидный пустой {} сразу завершает цепочку успешно; в §3 обязательная валидация корневого dict и типов списков, при битом JSON — переход к следующей модели (без вывода сырого JSON в чат).
+      2. Гонка read-modify-write и коллизия .txt: перечитывание актуальных speaker_names/speaker_names_sources в транзакции BEGIN IMMEDIATE перед записью и перед сравнением расхождений; в _finalize_speaker_naming обновлять только затронутые в FSM ключи; уникальное имя временного .txt (uuid4).
+      3. Бюджет времени для параллельного автораспознавания в _process_media: один вызов _get_models(mode) до запуска; 1–2 быстрые попытки по 10с (в free-режиме со 2-й модели); ждать после format_with_llm не дольше 5с (и не более 15с суммарно), иначе отмена и публикация как Спикер N.
+      4. Блокировка двойного клика (user_id, transcription_id) захватывается после проверки авторизации/владения (п. 2), до сброса FSM и сетевых вызовов Telegram/OpenRouter.
+      5. Контент пунктов пишется на языке оригинала, а статические заголовки разделов и короткая фраза «Явных решений и задач не найдено» берутся из словаря локализации (ru / en fallback, как LOCALIZATIONS).
+      6. В FSM именования показывать источник для ИИ-имени «(сейчас: Пётр — определил ИИ)» и добавить кнопку «🗑 Сбросить имя» для очистки уже заданного имени обратно до Спикер N.
+      7. В промпт action_items:{id} передавать канонический source_text с метками Спикер N + отдельный блок сохранённых имён с указанием источника (manual/ai) и строгим разделением задач (detected_speakers только из речи, защита от якорения).
+      8. Порог <10 символов считать по содержательному тексту реплик (после удаления строк-заголовков спикеров и шапки метаданных).
+    user_answer: |
+      подтверждаю
 # Entry format:
 # - asked_at: "YYYY-MM-DD HH:MM:SS"
 #   topic_keys: ["user_problem", "scope_boundaries"]
