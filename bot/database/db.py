@@ -54,6 +54,7 @@ class Database:
                     raw_text TEXT,
                     formatted_text TEXT,
                     speaker_names TEXT,
+                    speaker_names_sources TEXT,
                     FOREIGN KEY (user_id) REFERENCES users (user_id)
                 )
             """)
@@ -62,6 +63,7 @@ class Database:
                 "ALTER TABLE transcriptions ADD COLUMN raw_text TEXT",
                 "ALTER TABLE transcriptions ADD COLUMN formatted_text TEXT",
                 "ALTER TABLE transcriptions ADD COLUMN speaker_names TEXT",
+                "ALTER TABLE transcriptions ADD COLUMN speaker_names_sources TEXT",
                 "ALTER TABLE users ADD COLUMN llm_mode TEXT NOT NULL DEFAULT 'paid'",
             ):
                 try:
@@ -201,31 +203,8 @@ class Database:
             )
             await db.commit()
 
-    async def save_speaker_names(
-        self, transcription_id: int, speaker_names: dict[str, str]
-    ) -> None:
-        """Persist raw speaker number -> display name mapping as JSON."""
-        payload = json.dumps(speaker_names, ensure_ascii=False) if speaker_names else None
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "UPDATE transcriptions SET speaker_names = ? WHERE id = ?",
-                (payload, transcription_id),
-            )
-            await db.commit()
-
-    async def get_transcription(self, transcription_id: int) -> Optional[dict]:
-        """Get transcription metadata, stored texts, and parsed speaker_names dict."""
-        async with aiosqlite.connect(self.db_path) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                "SELECT * FROM transcriptions WHERE id = ?", (transcription_id,)
-            ) as cursor:
-                row = await cursor.fetchone()
-                if not row:
-                    return None
-                record = dict(row)
-
-        raw_names = record.get("speaker_names")
+    @staticmethod
+    def _decode_speaker_names(raw_names: object) -> dict[str, str]:
         parsed_names: dict[str, str] = {}
         if isinstance(raw_names, str) and raw_names:
             try:
@@ -238,7 +217,182 @@ class Database:
                     }
             except json.JSONDecodeError:
                 parsed_names = {}
+        return parsed_names
+
+    @staticmethod
+    def _decode_speaker_sources(
+        raw_sources: object, names: dict[str, str]
+    ) -> dict[str, str]:
+        """Decode speaker_names_sources JSON, defaulting legacy/missing entries to 'manual'."""
+        parsed_sources: dict[str, str] = {}
+        if isinstance(raw_sources, str) and raw_sources:
+            try:
+                decoded = json.loads(raw_sources)
+                if isinstance(decoded, dict):
+                    for k, v in decoded.items():
+                        key = str(k)
+                        if key in names and v in ("ai", "manual"):
+                            parsed_sources[key] = v
+            except json.JSONDecodeError:
+                parsed_sources = {}
+        # Backwards compatibility: existing names without source metadata are treated as manual
+        for key in names:
+            if key not in parsed_sources:
+                parsed_sources[key] = "manual"
+        return parsed_sources
+
+    async def save_speaker_names(
+        self,
+        transcription_id: int,
+        speaker_names: dict[str, str],
+        speaker_names_sources: dict[str, str] | None = None,
+    ) -> None:
+        """Persist raw speaker number -> display name mapping and source metadata as JSON."""
+        clean_names = {
+            str(k): str(v)
+            for k, v in (speaker_names or {}).items()
+            if isinstance(v, str) and v
+        }
+        if clean_names:
+            clean_sources: dict[str, str] = {}
+            for k in clean_names:
+                src = (speaker_names_sources or {}).get(k, "manual")
+                clean_sources[k] = src if src in ("ai", "manual") else "manual"
+            names_payload = json.dumps(clean_names, ensure_ascii=False)
+            sources_payload = json.dumps(clean_sources, ensure_ascii=False)
+        else:
+            names_payload = None
+            sources_payload = None
+
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE transcriptions SET speaker_names = ?, speaker_names_sources = ? WHERE id = ?",
+                (names_payload, sources_payload, transcription_id),
+            )
+            await db.commit()
+
+    async def merge_ai_speaker_names(
+        self,
+        transcription_id: int,
+        detected_names: dict[str, str],
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        """Atomically fill only missing speaker names with source 'ai' inside BEGIN IMMEDIATE.
+
+        Existing saved names (manual or ai) are never overwritten.
+        Returns (current_names, current_sources, newly_added).
+        """
+        async with aiosqlite.connect(self.db_path, isolation_level=None) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                async with db.execute(
+                    "SELECT speaker_names, speaker_names_sources FROM transcriptions WHERE id = ?",
+                    (transcription_id,),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    if not row:
+                        await db.execute("COMMIT")
+                        return {}, {}, {}
+                    current_names = self._decode_speaker_names(row["speaker_names"])
+                    current_sources = self._decode_speaker_sources(
+                        row["speaker_names_sources"], current_names
+                    )
+
+                newly_added: dict[str, str] = {}
+                for k, v in (detected_names or {}).items():
+                    key = str(k)
+                    if isinstance(v, str) and v and key not in current_names:
+                        current_names[key] = v
+                        current_sources[key] = "ai"
+                        newly_added[key] = v
+
+                if newly_added:
+                    await db.execute(
+                        "UPDATE transcriptions SET speaker_names = ?, speaker_names_sources = ? WHERE id = ?",
+                        (
+                            json.dumps(current_names, ensure_ascii=False),
+                            json.dumps(current_sources, ensure_ascii=False),
+                            transcription_id,
+                        ),
+                    )
+                await db.execute("COMMIT")
+                return current_names, current_sources, newly_added
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
+
+    async def apply_manual_speaker_updates(
+        self,
+        transcription_id: int,
+        draft_names: dict[str, str],
+        draft_sources: dict[str, str],
+        touched_speakers: set[str] | list[str],
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Atomically apply only touched FSM speaker updates/clears inside BEGIN IMMEDIATE.
+
+        Preserves names for untouched speakers that may have been filled concurrently.
+        """
+        touched = {str(k) for k in touched_speakers}
+        async with aiosqlite.connect(self.db_path, isolation_level=None) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                async with db.execute(
+                    "SELECT speaker_names, speaker_names_sources FROM transcriptions WHERE id = ?",
+                    (transcription_id,),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    if not row:
+                        await db.execute("COMMIT")
+                        return {}, {}
+                    current_names = self._decode_speaker_names(row["speaker_names"])
+                    current_sources = self._decode_speaker_sources(
+                        row["speaker_names_sources"], current_names
+                    )
+
+                for key in touched:
+                    if key in draft_names and draft_names[key]:
+                        current_names[key] = str(draft_names[key])
+                        src = draft_sources.get(key, "manual")
+                        current_sources[key] = src if src in ("ai", "manual") else "manual"
+                    else:
+                        current_names.pop(key, None)
+                        current_sources.pop(key, None)
+
+                names_payload = (
+                    json.dumps(current_names, ensure_ascii=False) if current_names else None
+                )
+                sources_payload = (
+                    json.dumps(current_sources, ensure_ascii=False) if current_names else None
+                )
+                await db.execute(
+                    "UPDATE transcriptions SET speaker_names = ?, speaker_names_sources = ? WHERE id = ?",
+                    (names_payload, sources_payload, transcription_id),
+                )
+                await db.execute("COMMIT")
+                return current_names, current_sources
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
+
+    async def get_transcription(self, transcription_id: int) -> Optional[dict]:
+        """Get transcription metadata, stored texts, and parsed speaker_names/sources dicts."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM transcriptions WHERE id = ?", (transcription_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                if not row:
+                    return None
+                record = dict(row)
+
+        parsed_names = self._decode_speaker_names(record.get("speaker_names"))
+        parsed_sources = self._decode_speaker_sources(
+            record.get("speaker_names_sources"), parsed_names
+        )
         record["speaker_names"] = parsed_names
+        record["speaker_names_sources"] = parsed_sources
         return record
 
     async def cleanup_old_raw_texts(self, retention_days: int = 180) -> int:
@@ -254,8 +408,10 @@ class Database:
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
                 "UPDATE transcriptions "
-                "SET raw_text = NULL, formatted_text = NULL, speaker_names = NULL "
-                "WHERE (raw_text IS NOT NULL OR formatted_text IS NOT NULL OR speaker_names IS NOT NULL) "
+                "SET raw_text = NULL, formatted_text = NULL, "
+                "speaker_names = NULL, speaker_names_sources = NULL "
+                "WHERE (raw_text IS NOT NULL OR formatted_text IS NOT NULL "
+                "OR speaker_names IS NOT NULL OR speaker_names_sources IS NOT NULL) "
                 "AND COALESCE(completed_at, created_at) < datetime('now', ?)",
                 (modifier,),
             )

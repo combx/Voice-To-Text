@@ -138,6 +138,14 @@ async def test_cleanup_old_raw_texts_clears_expired_only_and_preserves_balance(d
     await db.save_formatted_text(old_formatted_only_id, "formatted only without raw_text")
     await db.save_speaker_names(old_formatted_only_id, {"1": "Ghost"})
 
+    old_sources_only_id = await db.add_transcription(1, "src_only.mp3", "audio", 0.0)
+    async with aiosqlite.connect(db.db_path) as conn:
+        await conn.execute(
+            "UPDATE transcriptions SET speaker_names_sources = ? WHERE id = ?",
+            ('{"1": "ai"}', old_sources_only_id),
+        )
+        await conn.commit()
+
     near_boundary_id = await db.add_transcription(1, "fresh.mp3", "audio", 1800.0)
     await db.complete_transcription(near_boundary_id, language="en", speakers_count=1)
     await db.save_raw_text(near_boundary_id, "still within 180 days")
@@ -162,6 +170,11 @@ async def test_cleanup_old_raw_texts_clears_expired_only_and_preserves_balance(d
             (old_formatted_only_id,),
         )
         await conn.execute(
+            "UPDATE transcriptions SET created_at = datetime('now', '-181 days'), "
+            "completed_at = datetime('now', '-181 days') WHERE id = ?",
+            (old_sources_only_id,),
+        )
+        await conn.execute(
             "UPDATE transcriptions SET created_at = datetime('now', '-179 days'), "
             "completed_at = datetime('now', '-179 days') WHERE id = ?",
             (near_boundary_id,),
@@ -170,23 +183,40 @@ async def test_cleanup_old_raw_texts_clears_expired_only_and_preserves_balance(d
 
     # Exercise the default retention_days=180 contract
     cleared = await db.cleanup_old_raw_texts()
-    assert cleared == 3
+    assert cleared == 4
 
-    # Expired texts and speaker names (including raw_text=NULL rows) are cleared
+    # Verify raw SQLite speaker_names_sources column directly (not only decoded dict)
+    async with aiosqlite.connect(db.db_path) as conn:
+        for expired_id in (old_completed_id, old_formatted_only_id, old_sources_only_id):
+            async with conn.execute(
+                "SELECT speaker_names_sources FROM transcriptions WHERE id = ?",
+                (expired_id,),
+            ) as cur:
+                assert (await cur.fetchone())[0] is None
+        async with conn.execute(
+            "SELECT speaker_names_sources FROM transcriptions WHERE id = ?",
+            (near_boundary_id,),
+        ) as cur:
+            assert (await cur.fetchone())[0] is not None
+
+    # Expired texts and speaker names/sources (including raw_text=NULL rows) are cleared
     old_record = await db.get_transcription(old_completed_id)
     assert old_record["raw_text"] is None
     assert old_record["formatted_text"] is None
     assert old_record["speaker_names"] == {}
+    assert old_record["speaker_names_sources"] == {}
     assert await db.get_raw_text(old_uncompleted_id) is None
 
     fmt_only_record = await db.get_transcription(old_formatted_only_id)
     assert fmt_only_record["formatted_text"] is None
     assert fmt_only_record["speaker_names"] == {}
+    assert fmt_only_record["speaker_names_sources"] == {}
 
     fresh_record = await db.get_transcription(near_boundary_id)
     assert fresh_record["raw_text"] == "still within 180 days"
     assert fresh_record["formatted_text"] == "fresh formatted transcript"
     assert fresh_record["speaker_names"] == {"1": "Alice"}
+    assert fresh_record["speaker_names_sources"] == {"1": "manual"}
 
     # Running again is idempotent
     assert await db.cleanup_old_raw_texts() == 0
@@ -206,3 +236,49 @@ async def test_cleanup_old_raw_texts_rejects_non_positive_retention(db):
         await db.cleanup_old_raw_texts(retention_days=0)
     with pytest.raises(ValueError, match="retention_days"):
         await db.cleanup_old_raw_texts(retention_days=-5)
+
+
+async def test_speaker_names_sources_legacy_default_and_atomic_merges(db):
+    await db.add_user(1, "u1", "User One", status="approved")
+    tid = await db.add_transcription(1, "call.ogg", "voice", 120.0)
+    await db.complete_transcription(tid, language="ru", speakers_count=3)
+
+    # Simulate legacy row where speaker_names exists but speaker_names_sources is NULL
+    async with aiosqlite.connect(db.db_path) as conn:
+        await conn.execute(
+            "UPDATE transcriptions SET speaker_names = ?, speaker_names_sources = NULL WHERE id = ?",
+            ('{"1": "Иван"}', tid),
+        )
+        await conn.commit()
+
+    legacy = await db.get_transcription(tid)
+    assert legacy["speaker_names"] == {"1": "Иван"}
+    assert legacy["speaker_names_sources"] == {"1": "manual"}
+
+    # Atomic AI merge fills only missing speakers without overwriting legacy manual name
+    names, sources, added = await db.merge_ai_speaker_names(
+        tid, {"1": "Пётр", "2": "Мария"}
+    )
+    assert names == {"1": "Иван", "2": "Мария"}
+    assert sources == {"1": "manual", "2": "ai"}
+    assert added == {"2": "Мария"}
+
+    # Atomic manual update touches only specified keys and preserves untouched AI names
+    merged_names, merged_sources = await db.apply_manual_speaker_updates(
+        tid,
+        draft_names={"1": "Иван", "3": "Анна"},
+        draft_sources={"1": "manual", "3": "manual"},
+        touched_speakers=["3"],
+    )
+    assert merged_names == {"1": "Иван", "2": "Мария", "3": "Анна"}
+    assert merged_sources == {"1": "manual", "2": "ai", "3": "manual"}
+
+    # Clearing speaker 2 via touched_speakers removes both name and source
+    cleared_names, cleared_sources = await db.apply_manual_speaker_updates(
+        tid,
+        draft_names={"1": "Иван", "3": "Анна"},
+        draft_sources={"1": "manual", "3": "manual"},
+        touched_speakers=["2"],
+    )
+    assert cleared_names == {"1": "Иван", "3": "Анна"}
+    assert cleared_sources == {"1": "manual", "3": "manual"}

@@ -145,19 +145,27 @@ def _button_callbacks(markup) -> list[tuple[str, str]]:
 
 
 def test_build_transcription_keyboard_respects_speakers_count_and_language():
-    assert media.build_transcription_keyboard(1, "ru", speakers_count=1) is None
+    ru_single = _button_callbacks(media.build_transcription_keyboard(1, "ru", speakers_count=1))
+    assert ru_single == [("📋 Решения и задачи", "action_items:1")]
 
     en_single = _button_callbacks(media.build_transcription_keyboard(1, "en", speakers_count=1))
-    assert en_single == [("🇷🇺 Перевести на русский", "translate_1")]
+    assert en_single == [
+        ("📋 Решения и задачи", "action_items:1"),
+        ("🇷🇺 Перевести на русский", "translate_1"),
+    ]
 
     ru_multi = _button_callbacks(media.build_transcription_keyboard(5, "ru", speakers_count=2))
-    assert ru_multi == [("🏷 Назвать спикеров", "rename_start:5")]
+    assert ru_multi == [
+        ("🏷 Назвать спикеров", "rename_start:5"),
+        ("📋 Решения и задачи", "action_items:5"),
+    ]
 
     en_multi_renamed = _button_callbacks(
         media.build_transcription_keyboard(5, "en", speakers_count=3, has_custom_names=True)
     )
     assert en_multi_renamed == [
         ("🏷 Изменить имена", "rename_start:5"),
+        ("📋 Решения и задачи", "action_items:5"),
         ("🇷🇺 Перевести на русский", "translate_5"),
     ]
 
@@ -187,6 +195,8 @@ async def test_process_media_saves_formatted_text_before_sending_rename_button(
             )
         ),
     )
+    monkeypatch.setattr(media, "_get_models", AsyncMock(return_value=["openai/gpt-4o-mini"]))
+    monkeypatch.setattr(media, "detect_speaker_names", AsyncMock(return_value={}))
     monkeypatch.setattr(
         media,
         "format_with_llm",
@@ -224,6 +234,7 @@ async def test_process_media_saves_formatted_text_before_sending_rename_button(
     assert "🔵 Speaker 1 [00:00]" in saved_formatted
     assert buttons == [
         ("🏷 Назвать спикеров", "rename_start:1"),
+        ("📋 Решения и задачи", "action_items:1"),
         ("🇷🇺 Перевести на русский", "translate_1"),
     ]
 
@@ -293,6 +304,7 @@ async def test_step_by_step_naming_validation_txt_export_and_rerename(
     assert "Agreed with Иван &lt;PM&gt;." in combined_tg
     assert _button_callbacks(bot.sent_messages[-1].reply_markup) == [
         ("🏷 Изменить имена", f"rename_start:{tid}"),
+        ("📋 Решения и задачи", f"action_items:{tid}"),
         ("🇷🇺 Перевести на русский", f"translate_{tid}"),
     ]
 
