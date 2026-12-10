@@ -19,6 +19,8 @@ translation.
   - Reading incoming voice messages during meetings when listening is impossible.
   - Getting quick summaries of long voice messages and call recordings before deciding whether to
     read the full transcript.
+  - Extracting structured key moments, decisions, and action items (with owners and deadlines) from
+    call recordings on demand.
   - Translating non-Russian transcriptions into Russian on demand.
 
 ## Core Problem
@@ -32,12 +34,17 @@ summaries; the bot produces readable verbatim text plus a concise summary direct
 - **Media intake:** Telegram voice messages, video notes, audio, video, and supported documents.
 - **Speech-to-text & diarization:** Cloud transcription with speaker separation and automatic
   language detection.
-- **Post-transcription speaker naming:** Step-by-step dialog (for recordings with ≥2 speakers) to
-  replace generic speaker labels with real names deterministically across transcript body, summary,
-  `.txt` export, and subsequent Russian translation.
+- **Speaker naming (auto & manual):** Best-effort pre-publish AI detection of speaker names from
+  forms of address (for recordings with ≥2 speakers), paired with a step-by-step dialog to edit,
+  confirm, or reset names (`ai` vs `manual` provenance) across transcript body, summary, `.txt`
+  export, action items, and subsequent Russian translation.
 - **Verbatim LLM formatting & summary:** Adds punctuation, paragraph breaks, and a concise summary
   without altering or dropping transcript words; supports per-user `paid` / `free` mode switching
   with automatic fallback to free models.
+- **On-demand meeting outcomes & action items:** Inline button (`📋 Решения и задачи`) under every
+  transcription to extract key moments, decisions, and action items in the recording's original
+  language, backfill unnamed speakers, and warn when AI-detected names conflict with manually saved
+  names.
 - **On-demand translation:** Inline button to translate non-Russian transcriptions into Russian.
 - **Long-output ergonomics:** Periodic heartbeat updates during processing, Telegram chunking, and
   `.txt` export for long transcripts.
