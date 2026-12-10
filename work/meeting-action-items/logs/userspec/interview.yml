@@ -3,8 +3,8 @@
 
 interview_metadata:
   started: "2026-12-09 13:39:03"
-  last_updated: "2026-12-10 13:16:20"
-  status: "in_progress"  # in_progress | completed
+  last_updated: "2026-12-10 13:21:07"
+  status: "completed"  # in_progress | completed
   can_resume: true
 
 conversation_history:

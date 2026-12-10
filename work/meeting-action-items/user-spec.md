@@ -3,7 +3,7 @@
 created: 2026-12-09
 
 # Status: draft | approved
-status: draft
+status: approved
 
 # Work type: feature | bug | refactoring
 type: feature
