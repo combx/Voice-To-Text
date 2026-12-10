@@ -393,6 +393,61 @@ def validate_speaker_name(raw_input: str | None) -> tuple[str | None, str | None
     return cleaned, None
 
 
+_PLACEHOLDER_SPEAKER_NAMES = frozenset(
+    {"неизвестно", "неизвестный", "unknown", "n/a", "none", "null", "speaker", "спикер"}
+)
+_HEADER_SEPARATOR = "━━━━━━━━━━━━━━━━━━"
+
+
+def filter_ai_speaker_names(raw_names: object, speakers_count: int) -> dict[str, str]:
+    """Validate and filter AI-detected speaker names against range and placeholder rules."""
+    if not isinstance(raw_names, dict) or speakers_count < 2:
+        return {}
+
+    filtered: dict[str, str] = {}
+    for raw_key, raw_val in raw_names.items():
+        if not isinstance(raw_val, str):
+            continue
+        if isinstance(raw_key, bool):
+            continue
+        try:
+            speaker_num = int(str(raw_key).strip())
+        except (ValueError, TypeError):
+            continue
+        if speaker_num < 1 or speaker_num > speakers_count:
+            continue
+
+        cleaned, error = validate_speaker_name(raw_val)
+        if error is not None or cleaned is None:
+            continue
+        if _SPEAKER_LABEL_RE.fullmatch(cleaned):
+            continue
+        if cleaned.casefold() in _PLACEHOLDER_SPEAKER_NAMES:
+            continue
+
+        filtered[str(speaker_num)] = cleaned
+    return filtered
+
+
+def extract_meaningful_text(source_text: str | None) -> str:
+    """Return spoken transcript content without metadata headers or speaker-header lines."""
+    if not source_text:
+        return ""
+
+    lines = source_text.splitlines()
+    # If falling back to formatted_text, skip metadata header framed by two separator lines
+    sep_indices = [i for i, line in enumerate(lines) if line.strip() == _HEADER_SEPARATOR]
+    if len(sep_indices) >= 2 and sep_indices[0] <= 2:
+        lines = lines[sep_indices[1] + 1 :]
+
+    meaningful_lines = [
+        line.strip()
+        for line in lines
+        if line.strip() and not _SPEAKER_HEADER_LINE_RE.match(line)
+    ]
+    return " ".join(meaningful_lines).strip()
+
+
 def apply_speaker_names(
     text: str,
     speaker_names: dict[str, str] | None,
