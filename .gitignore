@@ -13,10 +13,15 @@ venv/
 .venv/
 env/
 
-# Environment variables
+# Environment variables & secrets
 .env
 .env.*
 !.env.example
+*.key
+credentials.json
+secrets/
+cookies.txt
+*cookies*.txt
 
 # IDE
 .idea/

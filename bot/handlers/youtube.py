@@ -106,6 +106,7 @@ async def handle_youtube_link(
         yt = await fetch_youtube_subtitles(
             parsed.video_id,
             max_duration_seconds=config.app.max_audio_duration,
+            cookies_file=config.app.youtube_cookies_file or None,
         )
     except YouTubeLiveStreamError:
         await message.answer(

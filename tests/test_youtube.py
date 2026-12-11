@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import io
 import json
 import sys
 from pathlib import Path
@@ -255,6 +256,28 @@ def test_select_subtitle_track_ignores_live_chat_and_random_auto_translations():
     }
     assert yt_service.select_subtitle_track(info_only_ab) is None
 
+    # HLS m3u8_native manifest entries (manifest.googlevideo.com) are skipped in favor of real vtt
+    info_m3u8 = {
+        "language": "en",
+        "subtitles": {},
+        "automatic_captions": {
+            "en": [
+                {
+                    "ext": "vtt",
+                    "protocol": "m3u8_native",
+                    "url": "https://manifest.googlevideo.com/api/manifest/hls_timedtext_playlist/foo",
+                },
+                {
+                    "ext": "vtt",
+                    "url": "https://www.youtube.com/api/timedtext?lang=en&fmt=vtt",
+                },
+            ]
+        },
+    }
+    m3u8_track = yt_service.select_subtitle_track(info_m3u8)
+    assert m3u8_track is not None
+    assert m3u8_track.url == "https://www.youtube.com/api/timedtext?lang=en&fmt=vtt"
+
 
 def test_parse_json3_vtt_and_periodic_timestamps():
     json3_payload = json.dumps(
@@ -455,7 +478,7 @@ def test_subtitle_downloader_ssrf_redirects_headers_size_cap_and_errors(monkeypa
         yt_service._sync_download_subtitle_track("https://www.youtube.com/api/timedtext")
 
 
-def test_sync_extract_youtube_info_options_and_download_error_classification(monkeypatch):
+def test_sync_extract_youtube_info_options_and_download_error_classification(monkeypatch, tmp_path):
     class _FakeDownloadError(Exception):
         pass
 
@@ -480,14 +503,14 @@ def test_sync_extract_youtube_info_options_and_download_error_classification(mon
             def extract_info(self, url, download=True):
                 captured["url"] = url
                 captured["download"] = download
-                return extract_behavior(url)
+                return extract_behavior(url, captured["opts"])
 
         fake_ytdlp.YoutubeDL = _FakeYDL
         monkeypatch.setitem(sys.modules, "yt_dlp", fake_ytdlp)
         monkeypatch.setitem(sys.modules, "yt_dlp.utils", fake_utils)
 
     # 1. Success verifies no-download options & download=False
-    _install_fake_ytdlp(lambda url: {"title": "OK", "duration": 120})
+    _install_fake_ytdlp(lambda url, opts: {"title": "OK", "duration": 120})
     info = yt_service._sync_extract_youtube_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     assert info["title"] == "OK"
     assert captured["url"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -496,6 +519,33 @@ def test_sync_extract_youtube_info_options_and_download_error_classification(mon
     assert captured["opts"]["ignore_no_formats_error"] is True
     assert captured["opts"]["check_formats"] is False
     assert captured["opts"]["noplaylist"] is True
+    assert "cookiefile" not in captured["opts"]
+
+    # 1b. Optional cookies_file is loaded into an in-memory StringIO buffer (safe with :ro mounts)
+    cookies_path = tmp_path / "cookies.txt"
+    cookies_path.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tk\tv\n", encoding="utf-8")
+    _install_fake_ytdlp(lambda url, opts: {"title": "With Cookies", "duration": 60})
+    yt_service._sync_extract_youtube_info(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ", cookies_file=str(cookies_path)
+    )
+    assert isinstance(captured["opts"]["cookiefile"], io.StringIO)
+    assert ".youtube.com" in captured["opts"]["cookiefile"].getvalue()
+
+    # Missing cookies_file path logs warning and omits cookiefile without crashing
+    _install_fake_ytdlp(lambda url, opts: {"title": "Fallback", "duration": 60})
+    yt_service._sync_extract_youtube_info(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ", cookies_file=str(tmp_path / "missing.txt")
+    )
+    assert "cookiefile" not in captured["opts"]
+
+    # 1c. Downgraded LOGIN_REQUIRED / bot-check warning with empty captions raises YouTubeFetchError
+    def _bot_blocked(url, opts):
+        opts["logger"].warning("[youtube] Sign in to confirm you're not a bot.")
+        return {"title": "Blocked", "subtitles": {}, "automatic_captions": {}}
+
+    _install_fake_ytdlp(_bot_blocked)
+    with pytest.raises(yt_service.YouTubeFetchError):
+        yt_service._sync_extract_youtube_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
     # 2. DownloadError classification
     for err_msg, expected_exc in [
@@ -504,7 +554,7 @@ def test_sync_extract_youtube_info_options_and_download_error_classification(mon
         ("Sign in to confirm your age", yt_service.YouTubeVideoUnavailableError),
         ("HTTP Error 429: Too Many Requests", yt_service.YouTubeFetchError),
     ]:
-        def _boom(url, m=err_msg):
+        def _boom(url, opts, m=err_msg):
             raise _FakeDownloadError(m)
 
         _install_fake_ytdlp(_boom)

@@ -44,6 +44,7 @@ class AppConfig:
     log_level: str
     assemblyai_initial_balance: float  # USD
     assemblyai_rate_per_hour: float    # USD per hour
+    youtube_cookies_file: str = ""     # Optional Netscape cookies.txt path for yt-dlp
 
 
 @dataclass
@@ -98,5 +99,6 @@ def load_config() -> Config:
             log_level=os.getenv("LOG_LEVEL", "INFO"),
             assemblyai_initial_balance=float(os.getenv("ASSEMBLYAI_INITIAL_BALANCE", "50.0")),
             assemblyai_rate_per_hour=float(os.getenv("ASSEMBLYAI_RATE_PER_HOUR", "0.17")),
+            youtube_cookies_file=os.getenv("YOUTUBE_COOKIES_FILE", "").strip(),
         ),
     )
