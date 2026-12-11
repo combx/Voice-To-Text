@@ -82,10 +82,11 @@ async def main() -> None:
     dp = Dispatcher()
     dp.workflow_data["config"] = config
 
-    # Register routers
-    from bot.handlers import start, admin, media
+    # Register routers (media.router MUST stay last because it owns waiting_for_name catch-all)
+    from bot.handlers import start, admin, youtube, media
     dp.include_router(start.router)
     dp.include_router(admin.router)
+    dp.include_router(youtube.router)
     dp.include_router(media.router)
 
     cleanup_task = asyncio.create_task(_periodic_raw_text_cleanup(db))

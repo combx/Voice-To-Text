@@ -141,8 +141,9 @@ async def cmd_stats(message: Message, state: FSMContext | None = None, **kwargs)
         f"   ✅ Одобрено: {stats['approved_users']}\n"
         f"   ⏳ Ожидают: {stats['pending_users']}\n"
         f"   ❌ Отклонено: {stats['rejected_users']}\n\n"
-        f"📝 Расшифровок: {stats['total_transcriptions']}\n"
-        f"⏱ Обработано аудио: {stats['total_duration_formatted']}\n\n"
+        f"📝 Расшифровок аудио: {stats['total_transcriptions']}\n"
+        f"⏱ Обработано аудио: {stats['total_duration_formatted']}\n"
+        f"🎬 YouTube-роликов: {stats.get('youtube_transcriptions', 0)}\n\n"
         f"💰 <b>Баланс API:</b>\n"
         f"🎙 Звук (AssemblyAI): ${balance['remaining']:.2f} (~{balance['hours_remaining']:.0f}ч)\n"
         f"🤖 Текст (OpenRouter): {or_balance_text}",

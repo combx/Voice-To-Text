@@ -41,7 +41,9 @@ from bot.services.formatter import (
     format_with_llm,
     get_action_items_empty_note,
     render_action_items,
+    translate_youtube_text,
 )
+from bot.services.youtube import sanitize_filename
 from bot.services.transcriber import (
     LOCALIZATIONS,
     apply_speaker_names,
@@ -106,6 +108,7 @@ def build_transcription_keyboard(
     speakers_count: int,
     *,
     has_custom_names: bool = False,
+    include_translate: bool = True,
 ) -> InlineKeyboardMarkup:
     """Build inline keyboard for the final chunk of a transcription."""
     builder = InlineKeyboardBuilder()
@@ -126,7 +129,7 @@ def build_transcription_keyboard(
         )
     )
 
-    if language != "ru":
+    if include_translate and language != "ru":
         builder.row(
             InlineKeyboardButton(
                 text="🇷🇺 Перевести на русский",
@@ -1205,14 +1208,16 @@ async def handle_action_items_callback(
             await callback.bot.send_message(chat_id=chat_id, text=part)
 
         if len(plain_output) > 4000:
-            file_name = record.get("file_name") or f"transcription_{transcription_id}"
+            safe_doc_name = sanitize_filename(
+                record.get("file_name"), fallback=f"transcription_{transcription_id}"
+            )
             txt_path = str(
                 TEMP_DIR / f"action_items_{transcription_id}_{uuid.uuid4().hex}.txt"
             )
             try:
                 with open(txt_path, "w", encoding="utf-8") as f:
                     f.write(plain_output)
-                doc = FSInputFile(txt_path, filename=f"{file_name}_итоги.txt")
+                doc = FSInputFile(txt_path, filename=f"{safe_doc_name}_итоги.txt")
                 await callback.bot.send_document(
                     chat_id=chat_id,
                     document=doc,
@@ -1269,6 +1274,20 @@ async def handle_translate_callback(callback: CallbackQuery, **kwargs) -> None:
         )
         return
 
+    is_youtube = record.get("file_type") == "youtube"
+    if is_youtube and len(dialogue_text) > 4000:
+        summary_text = record.get("formatted_text")
+        if not summary_text:
+            await callback.answer()
+            await callback.bot.send_message(
+                chat_id=chat_id,
+                text="⚠️ Саммари для этой записи недоступно — перевод возможен только для готового саммари.",
+            )
+            return
+        youtube_source_text = summary_text
+    else:
+        youtube_source_text = dialogue_text
+
     # Send temporary status only after confirming source text exists
     await callback.answer("⏳ Перевожу на русский...")
     status_msg = await callback.bot.send_message(
@@ -1278,17 +1297,19 @@ async def handle_translate_callback(callback: CallbackQuery, **kwargs) -> None:
     status_deleted = False
 
     try:
-        speaker_names = record.get("speaker_names") or {}
-        if speaker_names:
-            dialogue_text = apply_speaker_names(
-                dialogue_text, speaker_names, escape_html=False
-            )
-
         user = await db.get_user(callback.from_user.id)
         llm_mode = user.get("llm_mode", "paid") if user else "paid"
 
-        # Call LLM with translation mode
-        llm_result = await format_with_llm(dialogue_text, target_language="ru", mode=llm_mode)
+        if is_youtube:
+            llm_result = await translate_youtube_text(youtube_source_text, mode=llm_mode)
+        else:
+            speaker_names = record.get("speaker_names") or {}
+            if speaker_names:
+                dialogue_text = apply_speaker_names(
+                    dialogue_text, speaker_names, escape_html=False
+                )
+            # Call LLM with translation mode
+            llm_result = await format_with_llm(dialogue_text, target_language="ru", mode=llm_mode)
 
         if llm_result.error:
             await status_msg.edit_text(

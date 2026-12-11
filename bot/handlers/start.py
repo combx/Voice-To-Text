@@ -32,8 +32,8 @@ async def cmd_start(message: Message, state: FSMContext | None = None, **kwargs)
             )
         await message.answer(
             "👋 Привет, админ!\n\n"
-            "Бот готов к работе. Отправь мне аудио или видео файл, "
-            "и я расшифрую его в текст.\n\n"
+            "Бот готов к работе. Отправь мне аудио/видео файл или ссылку на YouTube, "
+            "и я подготовлю расшифровку или саммари субтитров.\n\n"
             "📋 Команды:\n"
             "/users — список пользователей\n"
             "/stats — статистика\n"
@@ -43,10 +43,10 @@ async def cmd_start(message: Message, state: FSMContext | None = None, **kwargs)
     if user and user["status"] == "approved":
         await message.answer(
             "👋 С возвращением!\n\n"
-            "Отправь мне аудио или видео файл, "
-            "и я расшифрую его в текст.\n\n"
+            "Отправь мне аудио/видео файл или ссылку на YouTube, "
+            "и я подготовлю расшифровку или саммари субтитров.\n\n"
             "🎤 Поддерживаю: голосовые, видеосообщения, "
-            "MP3, WAV, OGG, MP4 и другие форматы."
+            "MP3, WAV, OGG, MP4, ссылки YouTube и другие форматы."
         )
     elif user and user["status"] == "pending":
         await message.answer(

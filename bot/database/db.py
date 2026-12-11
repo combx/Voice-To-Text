@@ -437,16 +437,22 @@ class Database:
             ) as c:
                 rejected_users = (await c.fetchone())[0]
 
-            # Transcription stats
+            # Transcription stats (audio metrics exclude YouTube subtitle rows)
             async with db.execute(
-                "SELECT COUNT(*) FROM transcriptions WHERE status = 'completed'"
+                "SELECT COUNT(*) FROM transcriptions "
+                "WHERE status = 'completed' AND COALESCE(file_type, '') != 'youtube'"
             ) as c:
                 total_transcriptions = (await c.fetchone())[0]
             async with db.execute(
                 "SELECT COALESCE(SUM(duration_seconds), 0) FROM transcriptions "
-                "WHERE status = 'completed'"
+                "WHERE status = 'completed' AND COALESCE(file_type, '') != 'youtube'"
             ) as c:
                 total_duration = (await c.fetchone())[0]
+            async with db.execute(
+                "SELECT COUNT(*) FROM transcriptions "
+                "WHERE status = 'completed' AND file_type = 'youtube'"
+            ) as c:
+                youtube_transcriptions = (await c.fetchone())[0]
 
             # Format duration
             hours = int(total_duration // 3600)
@@ -462,6 +468,7 @@ class Database:
                 "pending_users": pending_users,
                 "rejected_users": rejected_users,
                 "total_transcriptions": total_transcriptions,
+                "youtube_transcriptions": youtube_transcriptions,
                 "total_duration": total_duration,
                 "total_duration_formatted": duration_formatted,
             }
@@ -483,7 +490,7 @@ class Database:
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(
                 "SELECT COALESCE(SUM(duration_seconds), 0) FROM transcriptions "
-                "WHERE status = 'completed'"
+                "WHERE status = 'completed' AND COALESCE(file_type, '') != 'youtube'"
             ) as c:
                 total_seconds = (await c.fetchone())[0]
 
