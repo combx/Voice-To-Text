@@ -1,6 +1,6 @@
 # Project: VoiceToText Bot
 
-> **Private Telegram bot that converts voice messages, video notes, and audio/video call recordings into speaker-diarized, verbatim-formatted text with summaries and on-demand Russian translation.**
+> **Private Telegram bot that converts voice messages, video notes, audio/video call recordings, and YouTube video subtitles into formatted text with summaries, action items, and on-demand Russian translation.**
 
 ---
 

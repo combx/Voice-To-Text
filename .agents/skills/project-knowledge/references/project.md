@@ -5,8 +5,8 @@
 **Name:** VoiceToText Bot (`Voice-To-Text`)
 
 **Description:** Private Telegram bot that transcribes voice messages, video notes, and audio/video
-call recordings into speaker-diarized, verbatim-formatted text with summaries and on-demand Russian
-translation.
+call recordings into speaker-diarized, verbatim-formatted text and extracts/summarizes YouTube
+video subtitles, with action items and on-demand Russian translation.
 
 **Documentation authority:** This Project Knowledge skill is the authoritative documentation.
 [CONCEPT.md](../../../../CONCEPT.md) is kept only as a historical initial draft.
@@ -17,11 +17,11 @@ translation.
   access).
 - **Primary use cases:**
   - Reading incoming voice messages during meetings when listening is impossible.
-  - Getting quick summaries of long voice messages and call recordings before deciding whether to
-    read the full transcript.
+  - Getting quick summaries of long voice messages, call recordings, and YouTube videos before
+    deciding whether to read or watch in full.
   - Extracting structured key moments, decisions, and action items (with owners and deadlines) from
-    call recordings on demand.
-  - Translating non-Russian transcriptions into Russian on demand.
+    call recordings and YouTube transcripts on demand.
+  - Translating non-Russian transcriptions and YouTube summaries into Russian on demand.
 
 ## Core Problem
 
@@ -32,6 +32,10 @@ summaries; the bot produces readable verbatim text plus a concise summary direct
 ## Live Capabilities (Current MVP)
 
 - **Media intake:** Telegram voice messages, video notes, audio, video, and supported documents.
+- **YouTube subtitle intake:** Accepts YouTube video links (up to 2 hours, excluding active/upcoming
+  livestreams), extracts one cleaned timestamped subtitle track without downloading video/audio or
+  spending AssemblyAI credits, and delivers a detailed summary in chat plus a `.txt` subtitle file
+  for long videos (>4000 chars) or a concise summary plus text in chat for short ones (≤4000 chars).
 - **Speech-to-text & diarization:** Cloud transcription with speaker separation and automatic
   language detection.
 - **Speaker naming (auto & manual):** Best-effort pre-publish AI detection of speaker names from
@@ -55,11 +59,12 @@ summaries; the bot produces readable verbatim text plus a concise summary direct
 
 - **Delivery model:** Phased, feature-by-feature development via `user-spec-planning` on top of the
   live MVP.
-- **Immediate next feature priority:** YouTube link intake (extract subtitles for summary, or offer
-  full audio transcription and formatting). A previous YouTube integration was removed in commit
-  `4dea085` due to cookies-handling complexity; any new design must address that reliability risk.
-- **Deferred work:** Tracked in [backlog.md](../../../../backlog.md) (additional video link sources,
-  Telegram >20 MB limit bypass, and v2/v3 ideas from `CONCEPT.md`).
+- **Immediate next feature priorities:** Telegram >20 MB file-size limit bypass for long call
+  recordings, optional YouTube audio-download/STT fallback for videos without subtitles, and
+  additional video link sources.
+- **Deferred work:** Tracked in [backlog.md](../../../../backlog.md) (Telegram >20 MB limit bypass,
+  YouTube audio fallback without subtitles, additional video link sources, and v3 ideas from
+  `CONCEPT.md`).
 
 ## Scope Boundaries
 

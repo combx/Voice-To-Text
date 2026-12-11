@@ -2,20 +2,29 @@
 
 ## Project-Specific Code Patterns
 
-- **Blocking HTTP isolation:** Synchronous `httpx` HTTP/2 calls to AssemblyAI and OpenRouter are
-  executed inside `asyncio.to_thread` to avoid blocking the `aiogram` event loop
+- **Blocking I/O & CPU isolation:** Synchronous `httpx` HTTP/2 calls (AssemblyAI, OpenRouter,
+  YouTube subtitle downloads), `yt-dlp` metadata extraction, and YouTube caption parsing/formatting
+  run inside `asyncio.to_thread` to avoid blocking the `aiogram` event loop
   ([bot/services/transcriber.py](../../../../bot/services/transcriber.py),
-  [bot/services/formatter.py](../../../../bot/services/formatter.py)).
+  [bot/services/formatter.py](../../../../bot/services/formatter.py),
+  [bot/services/youtube.py](../../../../bot/services/youtube.py)).
 - **Prompt compatibility & data boundaries:** System and user instructions are merged into a single
   `user` message for OpenRouter because several free models reject the `system` role; JSON
-  detection/extraction prompts isolate untrusted transcripts and saved speaker names inside
-  per-request random-nonce XML tags ([bot/services/formatter.py](../../../../bot/services/formatter.py)).
+  detection/extraction prompts and YouTube summary/translation prompts isolate untrusted titles,
+  transcripts, and saved speaker names inside per-request random-nonce XML tags (with YouTube
+  instructions placed after closing XML tags and plain-text-only Telegram output rules; see
+  [bot/services/formatter.py](../../../../bot/services/formatter.py)).
 - **Temp-file lifecycle:** All transient downloads, extracted WAVs, and uniquely named (`uuid4`)
   `.txt` exports are created under the OS temp directory (`voicetotext/`) and deleted in `finally`
-  blocks ([bot/services/audio.py](../../../../bot/services/audio.py),
+  blocks; untrusted YouTube titles used in `.txt` document names go through shared filename
+  sanitization (≤80 chars) ([bot/services/audio.py](../../../../bot/services/audio.py),
+  [bot/services/youtube.py](../../../../bot/services/youtube.py),
+  [bot/handlers/youtube.py](../../../../bot/handlers/youtube.py),
   [bot/handlers/media.py](../../../../bot/handlers/media.py)).
 - **Graceful LLM degradation:** If OpenRouter is unconfigured, times out, or every model fails
-  validation, the bot returns the raw AssemblyAI transcript rather than failing the job.
+  validation, audio processing returns the raw AssemblyAI transcript; YouTube processing leaves
+  `formatted_text = NULL`, delivers `.txt` subtitles with an error notice and no translate button
+  for long videos (>4000 chars), or delivers cleaned subtitles in chat for short videos (≤4000).
 - **Configuration injection:** `config` is placed in `Dispatcher.workflow_data["config"]` with
   `load_config()` fallback in handlers ([bot/main.py](../../../../bot/main.py)).
 - **HTML & `InaccessibleMessage` safety:** Under global `ParseMode.HTML`, untrusted filenames,
@@ -35,24 +44,26 @@
 ## Telegram UX Conventions
 
 - **Interface language:** Bot status messages, menus, errors, and admin commands are in Russian.
-  Transcription headers and summary titles follow the detected audio language using `LOCALIZATIONS`
-  (`ru` / `en`, defaulting to `en`; see
+  Transcription headers and summary titles follow the detected audio or subtitle language using
+  `LOCALIZATIONS` (`ru` / `en`, defaulting to `en`; see
   [bot/services/transcriber.py](../../../../bot/services/transcriber.py)).
 - **Status updates:** Keep separate per-stage status messages plus 30-second heartbeat messages
   during AssemblyAI and OpenRouter stages.
 - **Summary placement:** Place the summary at the **top** when audio duration exceeds 40 seconds
   (or during Russian translation), and at the **bottom** when duration is ≤40 seconds
   ([bot/services/formatter.py](../../../../bot/services/formatter.py)).
-- **Speaker & output formatting:** Speakers are prefixed with color emojis from `SPEAKER_COLORS`
-  and `[MM:SS]` timestamps. Messages exceeding 4096 chars split on newline boundaries; outputs
-  exceeding 4000 chars also attach a `.txt` document.
+- **Speaker & output formatting:** Audio speakers are prefixed with color emojis from
+  `SPEAKER_COLORS` and `[MM:SS]` timestamps; YouTube subtitle paragraphs use periodic `[MM:SS]` (or
+  `[H:MM:SS]` for videos ≥1 hour) timestamps. Messages exceeding 4096 chars split on newline
+  boundaries; audio outputs exceeding 4000 chars also attach a `.txt` document (for YouTube `>4000`
+  delivery, see Variant B below).
 - **Interactive controls:** Use inline buttons for access requests, admin approval/rejection,
   post-transcription speaker naming (`🏷 Назвать спикеров` / `🏷 Изменить имена` on the final chunk
   when `speakers_count >= 2`, using step-by-step prompts with ~100-char quote snippets, AI-source
   indicator `(сейчас: ... — определил ИИ)`, `⏭ Пропустить`, `❌ Отмена`, and `🗑 Сбросить имя` when
   a name is set), on-demand meeting outcomes (`📋 Решения и задачи` on the final chunk of every
   transcription), and on-demand Russian translation (shown on the final chunk when detected
-  language ≠ `ru`).
+  language ≠ `ru`, except degraded long YouTube runs where summarization failed; see below).
 
 ## Business Rules
 
@@ -92,13 +103,31 @@
   `OPENROUTER_MODELS` and cached auto-discovered `:free` models (context ≥16K). `free` skips paid
   models.
 - **LLM output validation:** Verbatim formatting rejects output shorter than input (`>=100%`) and
-  translation rejects output shorter than 50% of input; structured JSON calls (speaker detection
-  and action-items extraction) bypass length guards in favor of strict JSON schema validation
-  (advancing the fallback chain on malformed or wrong-type output) and bounded `max_tokens`
+  audio translation rejects output shorter than 50% of input; structured JSON calls (speaker
+  detection and action-items extraction) bypass length guards in favor of strict JSON schema
+  validation; dedicated YouTube summarization bypasses verbatim length guards and YouTube
+  translation enforces a ≥40% length floor with bounded `max_tokens`
   ([bot/services/formatter.py](../../../../bot/services/formatter.py)).
+- **YouTube subtitle intake & delivery:**
+  - Only URLs matching the strict YouTube host allowlist (`youtube.com`, `www.youtube.com`,
+    `m.youtube.com`, `youtu.be`) with an 11-char `video_id` are accepted; `yt-dlp` always receives
+    the canonical `https://www.youtube.com/watch?v={video_id}` URL, and subtitle downloads enforce
+    per-hop HTTPS allowlist validation and soft-block detection under the caps in
+    [architecture.md](architecture.md)
+    ([bot/services/youtube.py](../../../../bot/services/youtube.py)).
+  - Active/upcoming livestreams and videos exceeding `MAX_AUDIO_DURATION` (checked via metadata or
+    last parsed cue timestamp when `duration is None`) are rejected. Track selection excludes
+    `live_chat`, HLS caption manifests, and arbitrary auto-translations, normalizing BCP-47 tags to
+    ISO 639-1.
+  - **Variant B delivery:** Subtitles `>4000` chars send only the detailed summary in chat (saved
+    to `formatted_text`) and place full timestamped subtitles exclusively in `.txt`; `<=4000` chars
+    send a concise summary plus cleaned subtitles in chat without `.txt`. YouTube `translate_{id}`
+    translates `formatted_text` for `>4000` rows (notifying explicitly if `formatted_text IS NULL`)
+    and `raw_text` for `<=4000` rows via dedicated YouTube translation.
 - **Balance accounting:** AssemblyAI remaining balance is computed locally in SQLite from
-  `ASSEMBLYAI_INITIAL_BALANCE - hours_completed * ASSEMBLYAI_RATE_PER_HOUR` and blocks jobs when
-  estimated cost exceeds remaining balance. OpenRouter balance is fetched live from `/v1/credits`.
+  `ASSEMBLYAI_INITIAL_BALANCE - hours_completed * ASSEMBLYAI_RATE_PER_HOUR` excluding
+  `file_type = 'youtube'` rows, and blocks audio jobs when estimated cost exceeds remaining balance.
+  OpenRouter balance is fetched live from `/v1/credits`.
 
 ## Git Workflow
 
@@ -117,12 +146,16 @@
   (HTTP-boundary mocks), OpenRouter fallback/verbatim guards/JSON detection & extraction/discovery/
   balance (HTTP-boundary mocks), speaker-naming FSM/Dispatcher routing/callback security,
   pre-publish speaker detection & `action_items:{id}` concurrency/races (`MemoryStorage` + temp
-  SQLite), and online SQLite backup/pruning/restore.
+  SQLite), offline HTTP-boundary and unit tests for YouTube intake, SSRF/redirect guards, caption
+  parsing, OpenRouter helpers, Variant B delivery, and FSM interruption, and online SQLite
+  backup/pruning/restore.
 - **CI:** GitHub Actions workflow [.github/workflows/ci.yml](../../../../.github/workflows/ci.yml)
   runs `pytest -v` on Python 3.11 for pushes and pull requests targeting `dev` and `main`
   (`contents: read`, 10-minute job timeout).
-- **Manual verification:** Live Telegram handler flows, `ffmpeg`/`ffprobe` media extraction, and
-  end-to-end cloud API calls are verified manually in Telegram against a running bot instance.
-- **Security gates:** Keep `.env`, `.env.*` (except `.env.example`), `data/bot.db` (plus `-wal`,
-  `-shm`, `-journal` sidecars), and `backups/` out of Git ([.gitignore](../../../../.gitignore))
-  and Docker images ([.dockerignore](../../../../.dockerignore)); never log API tokens or secrets.
+- **Manual verification:** Live Telegram handler flows, `ffmpeg`/`ffprobe` media extraction, YouTube
+  subtitle intake, and end-to-end cloud API calls are verified manually in Telegram against a
+  running bot instance.
+- **Security gates:** Keep `.env`, `.env.*` (except `.env.example`), `cookies.txt` /
+  `*cookies*.txt`, `docker-compose.override.yml`, `data/bot.db` (plus `-wal`, `-shm`, `-journal`
+  sidecars), and `backups/` out of Git ([.gitignore](../../../../.gitignore)) and Docker images
+  ([.dockerignore](../../../../.dockerignore)); never log API tokens, cookie contents, or secrets.
