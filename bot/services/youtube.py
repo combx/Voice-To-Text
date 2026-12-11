@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import json
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
@@ -198,8 +200,17 @@ def _pick_track_format(entries: object) -> tuple[str, str, dict[str, str]] | Non
         if not isinstance(entry, dict):
             continue
         ext = str(entry.get("ext") or "").lower()
+        protocol = str(entry.get("protocol") or "").lower()
+        if protocol in ("m3u8", "m3u8_native"):
+            continue
         url = entry.get("url")
         if not isinstance(url, str) or not url.strip():
+            continue
+        clean_url = url.strip()
+        try:
+            if (urlsplit(clean_url).hostname or "").lower() == "manifest.googlevideo.com":
+                continue
+        except ValueError:
             continue
         headers = entry.get("http_headers")
         safe_headers = (
@@ -208,9 +219,9 @@ def _pick_track_format(entries: object) -> tuple[str, str, dict[str, str]] | Non
             else {}
         )
         if ext == "json3":
-            return ("json3", url.strip(), safe_headers)
+            return ("json3", clean_url, safe_headers)
         if ext == "vtt" and best_vtt is None:
-            best_vtt = ("vtt", url.strip(), safe_headers)
+            best_vtt = ("vtt", clean_url, safe_headers)
     return best_vtt
 
 
@@ -583,19 +594,50 @@ def format_subtitle_paragraphs(
     return "\n\n".join(paragraphs), max_ts
 
 
-def _sync_extract_youtube_info(canonical_url: str) -> dict:
+class _YtDlpWarningCollector:
+    """Capture yt-dlp warnings/errors without polluting stdout."""
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def debug(self, msg: str) -> None:
+        return
+
+    def warning(self, msg: str) -> None:
+        self.messages.append(str(msg))
+
+    def error(self, msg: str) -> None:
+        self.messages.append(str(msg))
+
+
+def _sync_extract_youtube_info(
+    canonical_url: str,
+    *,
+    cookies_file: str | None = None,
+) -> dict:
     """Extract video metadata and subtitle track list via yt-dlp without downloading media."""
     import yt_dlp
 
-    ydl_opts = {
+    collector = _YtDlpWarningCollector()
+    ydl_opts: dict = {
         "skip_download": True,
         "ignore_no_formats_error": True,
         "check_formats": False,
         "noplaylist": True,
         "quiet": True,
-        "no_warnings": True,
+        "logger": collector,
         "socket_timeout": 15,
     }
+    if cookies_file:
+        try:
+            cookie_text = Path(cookies_file).read_text(encoding="utf-8")
+        except OSError as e:
+            logger.warning("Could not read YouTube cookies file %s: %s", cookies_file, e)
+        else:
+            if cookie_text.strip():
+                # Pass an in-memory StringIO buffer so yt-dlp never writes back to read-only mounts
+                ydl_opts["cookiefile"] = io.StringIO(cookie_text)
+
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(canonical_url, download=False)
@@ -624,6 +666,29 @@ def _sync_extract_youtube_info(canonical_url: str) -> dict:
 
     if not isinstance(info, dict):
         raise YouTubeFetchError("yt-dlp returned empty metadata")
+
+    # ignore_no_formats_error can downgrade LOGIN_REQUIRED / bot checks into warnings + empty captions
+    if not (info.get("subtitles") or {}) and not (info.get("automatic_captions") or {}):
+        joined_warnings = " ".join(collector.messages).lower()
+        if any(
+            marker in joined_warnings
+            for marker in ("sign in to confirm you", "not a bot", "login_required")
+        ):
+            logger.warning(
+                "YouTube metadata fetch blocked by bot/login check for %s", canonical_url
+            )
+            raise YouTubeFetchError("YouTube requires authentication / bot verification")
+        if any(
+            marker in joined_warnings
+            for marker in (
+                "private video",
+                "video unavailable",
+                "sign in to confirm your age",
+                "members-only",
+            )
+        ):
+            raise YouTubeVideoUnavailableError("Video unavailable or restricted")
+
     return info
 
 
@@ -640,6 +705,7 @@ async def fetch_youtube_subtitles(
     video_id: str,
     *,
     max_duration_seconds: int = 7200,
+    cookies_file: str | None = None,
 ) -> YouTubeSubtitleResult:
     """Fetch metadata and one cleaned subtitle track for a validated YouTube video ID."""
     if not VIDEO_ID_RE.fullmatch(video_id):
@@ -648,8 +714,13 @@ async def fetch_youtube_subtitles(
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
 
     try:
+        extract_coro = (
+            asyncio.to_thread(_sync_extract_youtube_info, canonical_url, cookies_file=cookies_file)
+            if cookies_file
+            else asyncio.to_thread(_sync_extract_youtube_info, canonical_url)
+        )
         info = await asyncio.wait_for(
-            asyncio.to_thread(_sync_extract_youtube_info, canonical_url),
+            extract_coro,
             timeout=YTDLP_EXTRACT_TIMEOUT,
         )
     except asyncio.TimeoutError as e:
