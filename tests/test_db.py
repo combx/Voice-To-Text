@@ -282,3 +282,40 @@ async def test_speaker_names_sources_legacy_default_and_atomic_merges(db):
     )
     assert cleared_names == {"1": "Иван", "3": "Анна"}
     assert cleared_sources == {"1": "manual", "3": "manual"}
+
+
+async def test_youtube_rows_excluded_from_assemblyai_balance_and_audio_stats(db):
+    await db.add_user(1, "u1", "User One", status="approved")
+
+    audio_id = await db.add_transcription(1, "call.ogg", "voice", 3600.0)
+    await db.complete_transcription(audio_id, language="ru", speakers_count=2)
+
+    yt_id = await db.add_transcription(1, "Long YouTube Talk", "youtube", 7200.0)
+    await db.complete_transcription(yt_id, language="en", speakers_count=0)
+    await db.save_raw_text(yt_id, "[00:00] Subtitle text")
+    await db.save_formatted_text(yt_id, "Detailed summary")
+
+    stats = await db.get_stats()
+    assert stats["total_transcriptions"] == 1
+    assert stats["total_duration"] == 3600.0
+    assert stats["youtube_transcriptions"] == 1
+
+    # Only the 1h audio recording deducts AssemblyAI credits ($0.17), NOT the 2h YouTube video
+    balance = await db.get_balance(initial_balance=50.0, rate_per_hour=0.17)
+    assert balance["hours_used"] == 1.0
+    assert balance["spent"] == 0.17
+    assert balance["remaining"] == 49.83
+
+    # 180-day cleanup clears YouTube raw_text and formatted_text too
+    async with aiosqlite.connect(db.db_path) as conn:
+        await conn.execute(
+            "UPDATE transcriptions SET created_at = datetime('now', '-185 days'), "
+            "completed_at = datetime('now', '-181 days') WHERE id = ?",
+            (yt_id,),
+        )
+        await conn.commit()
+
+    assert await db.cleanup_old_raw_texts(180) == 1
+    yt_row = await db.get_transcription(yt_id)
+    assert yt_row["raw_text"] is None
+    assert yt_row["formatted_text"] is None
