@@ -3,7 +3,7 @@
 
 interview_metadata:
   started: "2026-12-11 05:01:23"
-  last_updated: "2026-12-11 05:57:21"
+  last_updated: "2026-12-11 06:29:16"
   status: "in_progress"  # in_progress | completed
   can_resume: true
 
@@ -13,7 +13,22 @@ conversation_history:
     agent_questions: |
       Исходный запрос пользователя на выбор следующей фичи.
     user_answer: |
-      давай сделаем пункт 2, но для начала без скачивания видео и расшифровки, только получение субтитров и их обработка.
+      да
+  - asked_at: "2026-12-11 06:10:00"
+    topic_keys: ["user_stories", "edge_cases", "error_scenarios", "risks", "technical_decisions", "integration_points", "verification_strategy"]
+    agent_questions: |
+      Подтверждение 9 правок по итогам раунда 1 валидации (userspec-quality-validator + userspec-adequacy-validator):
+      1. yt-dlp в python:3.11-slim без JS-рантайма: использовать ignore_no_formats_error=True, check_formats=False; распознавать DownloadError для is_upcoming/премьер; убрать fallback языка по formats (оставить info['language'] -> *-orig в automatic_captions).
+      2. Загрузка дорожки через httpx: передавать http_headers от yt-dlp, ручные редиректы до 3 шагов с проверкой https:// + allowlist YouTube/Google на каждом шаге, лимит ответа 5 МБ, пустое тело (0 байт) или text/html при HTTP 200 трактовать как сбой YouTube с логированием status/content-type/size; при duration is None не падать и проверять последний таймкод субтитров <= max_audio_duration.
+      3. Исключать служебный ключ live_chat и дорожки без json3/vtt при выборе субтитров.
+      4. Убрать избыточный формат srv1 (оставить только json3 и vtt).
+      5. Дополнить Acceptance and Verification проверками SSRF-редиректов URL дорожки, сетевых сбоев/таймаута/HTTP 429/пустого HTTP 200 и обновления /start.
+      6. В db.get_stats() total_transcriptions и total_duration считают только аудио (COALESCE(file_type, '') != 'youtube'), а youtube_transcriptions — YouTube; в /stats выводить раздельно.
+      7. Точная граница санитизации .txt-имён: общая sanitize_filename (<=80 символов) применяется в экспорте субтитров YouTube (youtube.py) и в handle_action_items_callback (media.py).
+      8. Для коротких субтитров (len(raw_text) <= 4000) .txt не прикреплять (только разбиение в чате split_message); .txt строго для длинных (>4000).
+      9. Единая функция translate_youtube_text в formatter.py поверх _sync_call_openrouter_raw + _get_models с random-nonce XML-разделителями, 60с/модель, 90с всего, max_tokens=4096, проверка длины >=40% без дублирования заголовка «Краткое содержание».
+    user_answer: |
+      подтверждаювай сделаем пункт 2, но для начала без скачивания видео и расшифровки, только получение субтитров и их обработка.
   - asked_at: "2026-12-11 05:03:00"
     topic_keys: ["feature_description", "user_problem", "constraints", "scope_boundaries"]
     agent_questions: |
@@ -65,6 +80,21 @@ conversation_history:
       4. Общая санитизация и ограничение длины (~80 символов) имени .txt-документа (удаление /\:*?"<>| и управляющих символов) для экспорта субтитров YouTube и в handle_action_items_callback.
     user_answer: |
       да
+  - asked_at: "2026-12-11 06:10:00"
+    topic_keys: ["user_stories", "edge_cases", "error_scenarios", "risks", "technical_decisions", "integration_points", "verification_strategy"]
+    agent_questions: |
+      Подтверждение 9 правок по итогам раунда 1 валидации (userspec-quality-validator + userspec-adequacy-validator):
+      1. yt-dlp в python:3.11-slim без JS-рантайма: использовать ignore_no_formats_error=True, check_formats=False; распознавать DownloadError для is_upcoming/премьер; убрать fallback языка по formats (оставить info['language'] -> *-orig в automatic_captions).
+      2. Загрузка дорожки через httpx: передавать http_headers от yt-dlp, ручные редиректы до 3 шагов с проверкой https:// + allowlist YouTube/Google на каждом шаге, лимит ответа 5 МБ, пустое тело (0 байт) или text/html при HTTP 200 трактовать как сбой YouTube с логированием status/content-type/size; при duration is None не падать и проверять последний таймкод субтитров <= max_audio_duration.
+      3. Исключать служебный ключ live_chat и дорожки без json3/vtt при выборе субтитров.
+      4. Убрать избыточный формат srv1 (оставить только json3 и vtt).
+      5. Дополнить Acceptance and Verification проверками SSRF-редиректов URL дорожки, сетевых сбоев/таймаута/HTTP 429/пустого HTTP 200 и обновления /start.
+      6. В db.get_stats() total_transcriptions и total_duration считают только аудио (COALESCE(file_type, '') != 'youtube'), а youtube_transcriptions — YouTube; в /stats выводить раздельно.
+      7. Точная граница санитизации .txt-имён: общая sanitize_filename (<=80 символов) применяется в экспорте субтитров YouTube (youtube.py) и в handle_action_items_callback (media.py).
+      8. Для коротких субтитров (len(raw_text) <= 4000) .txt не прикреплять (только разбиение в чате split_message); .txt строго для длинных (>4000).
+      9. Единая функция translate_youtube_text в formatter.py поверх _sync_call_openrouter_raw + _get_models с random-nonce XML-разделителями, 60с/модель, 90с всего, max_tokens=4096, проверка длины >=40% без дублирования заголовка «Краткое содержание».
+    user_answer: |
+      подтверждаю
 # Entry format:
 # - asked_at: "YYYY-MM-DD HH:MM:SS"
 #   topic_keys: ["user_problem", "scope_boundaries"]
