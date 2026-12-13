@@ -84,28 +84,41 @@ def _speaker_emoji(speaker: str, speaker_map: dict) -> str:
     return speaker_map[speaker]
 
 
-def _sync_upload_file(api_key: str, wav_path: str) -> str:
-    """Upload audio file to AssemblyAI (synchronous, run in thread).
+_UPLOAD_CHUNK_SIZE = 256 * 1024  # 256 KiB streaming chunks
+_RETRIABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
-    Uses httpx with generous write/read timeouts.
+
+def _iter_file_chunks(file_path: str, chunk_size: int | None = None):
+    """Yield binary chunks from file_path without buffering the entire file in RAM."""
+    size = chunk_size if chunk_size is not None else _UPLOAD_CHUNK_SIZE
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(size)
+            if not chunk:
+                break
+            yield chunk
+
+
+def _sync_upload_file(api_key: str, wav_path: str) -> str:
+    """Upload audio file to AssemblyAI via chunked streaming (synchronous, run in thread).
+
+    Uses httpx with generous write/read timeouts and retries transient network/429/5xx errors.
     Returns the upload URL.
     """
     import os
+
     file_size = os.path.getsize(wav_path)
     logger.info("Uploading %s (%d bytes) to AssemblyAI...", wav_path, file_size)
 
     headers = {
         "authorization": api_key,
         "content-type": "application/octet-stream",
+        "content-length": str(file_size),
     }
-
-    with open(wav_path, "rb") as f:
-        file_data = f.read()
 
     timeout = httpx.Timeout(timeout=300.0, connect=30.0, read=300.0, write=300.0)
 
     t0 = time.monotonic()
-    
     max_retries = 3
     resp = None
     for attempt in range(max_retries):
@@ -114,29 +127,47 @@ def _sync_upload_file(api_key: str, wav_path: str) -> str:
                 resp = client.post(
                     f"{ASSEMBLYAI_BASE}/upload",
                     headers=headers,
-                    content=file_data,
+                    content=_iter_file_chunks(wav_path),
                 )
-            break
         except httpx.RequestError as e:
             if attempt == max_retries - 1:
-                raise RuntimeError(f"Сетевая ошибка при загрузке аудио в AssemblyAI после {max_retries} попыток: {e}") from e
-            logger.warning("Upload attempt %d failed: %s. Retrying in 2 seconds...", attempt + 1, e)
-            import time as _time
-            _time.sleep(2)
+                raise RuntimeError(
+                    f"Сетевая ошибка при загрузке аудио в AssemblyAI после {max_retries} попыток: {e}"
+                ) from e
+            delay = 2 * (attempt + 1)
+            logger.warning("Upload attempt %d failed: %s. Retrying in %ds...", attempt + 1, e, delay)
+            time.sleep(delay)
+            continue
 
-    elapsed = time.monotonic() - t0
-
-    if resp.status_code != 200:
+        if resp.status_code == 200:
+            break
+        if resp.status_code in _RETRIABLE_HTTP_STATUSES and attempt < max_retries - 1:
+            delay = 2 * (attempt + 1)
+            logger.warning(
+                "Upload attempt %d returned HTTP %d. Retrying in %ds...",
+                attempt + 1,
+                resp.status_code,
+                delay,
+            )
+            time.sleep(delay)
+            continue
         raise RuntimeError(f"AssemblyAI upload failed ({resp.status_code}): {resp.text[:200]}")
 
-    data = resp.json()
-    upload_url = data["upload_url"]
+    elapsed = time.monotonic() - t0
+    if resp is None or resp.status_code != 200:
+        raise RuntimeError("AssemblyAI upload failed")
+
+    try:
+        data = resp.json()
+        upload_url = data["upload_url"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise RuntimeError(f"AssemblyAI upload returned invalid JSON: {e}") from e
     logger.info("File uploaded to AssemblyAI in %.1fs: %s", elapsed, upload_url)
     return upload_url
 
 
 def _sync_create_transcript(api_key: str, audio_url: str) -> str:
-    """Submit transcription request (synchronous). Returns transcript ID."""
+    """Submit transcription request with bounded retries (synchronous). Returns transcript ID."""
     headers = {
         "authorization": api_key,
         "content-type": "application/json",
@@ -149,18 +180,53 @@ def _sync_create_transcript(api_key: str, audio_url: str) -> str:
     }
 
     timeout = httpx.Timeout(timeout=30.0)
-    with httpx.Client(timeout=timeout, http2=True) as client:
-        resp = client.post(
-            f"{ASSEMBLYAI_BASE}/transcript",
-            headers=headers,
-            json=payload,
+    max_retries = 3
+    resp = None
+    for attempt in range(max_retries):
+        try:
+            with httpx.Client(timeout=timeout, http2=True) as client:
+                resp = client.post(
+                    f"{ASSEMBLYAI_BASE}/transcript",
+                    headers=headers,
+                    json=payload,
+                )
+        except httpx.RequestError as e:
+            if attempt == max_retries - 1:
+                raise RuntimeError(f"AssemblyAI transcript request network error: {e}") from e
+            delay = 2 * (attempt + 1)
+            logger.warning(
+                "Create transcript attempt %d failed: %s. Retrying in %ds...",
+                attempt + 1,
+                e,
+                delay,
+            )
+            time.sleep(delay)
+            continue
+
+        if resp.status_code == 200:
+            break
+        if resp.status_code in _RETRIABLE_HTTP_STATUSES and attempt < max_retries - 1:
+            delay = 2 * (attempt + 1)
+            logger.warning(
+                "Create transcript attempt %d returned HTTP %d. Retrying in %ds...",
+                attempt + 1,
+                resp.status_code,
+                delay,
+            )
+            time.sleep(delay)
+            continue
+        raise RuntimeError(
+            f"AssemblyAI transcript request failed ({resp.status_code}): {resp.text[:200]}"
         )
 
-    if resp.status_code != 200:
-        raise RuntimeError(f"AssemblyAI transcript request failed ({resp.status_code}): {resp.text[:200]}")
+    if resp is None or resp.status_code != 200:
+        raise RuntimeError("AssemblyAI transcript request failed")
 
-    data = resp.json()
-    transcript_id = data["id"]
+    try:
+        data = resp.json()
+        transcript_id = data["id"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise RuntimeError(f"AssemblyAI transcript response invalid JSON: {e}") from e
     logger.info("Transcript requested: %s", transcript_id)
     return transcript_id
 
@@ -169,39 +235,102 @@ def _sync_poll_transcript(
     api_key: str,
     transcript_id: str,
     max_wait_seconds: int = 1800,
+    max_consecutive_errors: int = 5,
 ) -> dict:
-    """Poll until transcription is complete (synchronous). Returns full JSON.
+    """Poll until transcription is complete (synchronous) with connection reuse and retries.
 
     Args:
         max_wait_seconds: Maximum total wait time. Raises RuntimeError if exceeded.
                           Default is 1800 seconds (30 minutes).
+        max_consecutive_errors: Max consecutive transient HTTP/network/parse errors before aborting.
     """
     headers = {"authorization": api_key}
     url = f"{ASSEMBLYAI_BASE}/transcript/{transcript_id}"
     timeout = httpx.Timeout(timeout=30.0)
     start_time = time.monotonic()
+    consecutive_errors = 0
 
-    while True:
-        elapsed = time.monotonic() - start_time
-        if elapsed > max_wait_seconds:
-            raise RuntimeError(
-                f"Транскрипция {transcript_id} не завершилась за "
-                f"{max_wait_seconds // 60} минут. Попробуйте ещё раз."
-            )
+    with httpx.Client(timeout=timeout, http2=True) as client:
+        while True:
+            elapsed = time.monotonic() - start_time
+            if elapsed > max_wait_seconds:
+                raise RuntimeError(
+                    f"Транскрипция {transcript_id} не завершилась за "
+                    f"{max_wait_seconds // 60} минут. Попробуйте ещё раз."
+                )
 
-        with httpx.Client(timeout=timeout, http2=True) as client:
-            resp = client.get(url, headers=headers)
+            try:
+                resp = client.get(url, headers=headers)
+            except httpx.RequestError as e:
+                consecutive_errors += 1
+                if consecutive_errors >= max_consecutive_errors:
+                    raise RuntimeError(
+                        f"Сетевая ошибка при опросе транскрипции {transcript_id}: {e}"
+                    ) from e
+                delay = min(30, 2 ** consecutive_errors)
+                logger.warning(
+                    "Poll %s network error (%d/%d): %s. Retrying in %ds...",
+                    transcript_id,
+                    consecutive_errors,
+                    max_consecutive_errors,
+                    e,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
 
-        data = resp.json()
-        status = data["status"]
+            if resp.status_code != 200:
+                if resp.status_code in _RETRIABLE_HTTP_STATUSES:
+                    consecutive_errors += 1
+                    if consecutive_errors >= max_consecutive_errors:
+                        raise RuntimeError(
+                            f"AssemblyAI poll failed ({resp.status_code}): {resp.text[:200]}"
+                        )
+                    delay = min(30, 2 ** consecutive_errors)
+                    logger.warning(
+                        "Poll %s returned HTTP %d (%d/%d). Retrying in %ds...",
+                        transcript_id,
+                        resp.status_code,
+                        consecutive_errors,
+                        max_consecutive_errors,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(
+                    f"AssemblyAI poll failed ({resp.status_code}): {resp.text[:200]}"
+                )
 
-        if status == "completed":
-            logger.info("Transcript %s completed in %.1fs", transcript_id, elapsed)
-            return data
-        elif status == "error":
-            error = data.get("error", "Unknown error")
-            raise RuntimeError(f"Ошибка распознавания: {error}")
-        else:
+            try:
+                data = resp.json()
+                status = data["status"]
+            except (ValueError, KeyError, TypeError) as e:
+                consecutive_errors += 1
+                if consecutive_errors >= max_consecutive_errors:
+                    raise RuntimeError(
+                        f"AssemblyAI poll returned malformed response for {transcript_id}: {e}"
+                    ) from e
+                delay = min(30, 2 ** consecutive_errors)
+                logger.warning(
+                    "Poll %s malformed JSON (%d/%d): %s. Retrying in %ds...",
+                    transcript_id,
+                    consecutive_errors,
+                    max_consecutive_errors,
+                    e,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+
+            consecutive_errors = 0
+
+            if status == "completed":
+                logger.info("Transcript %s completed in %.1fs", transcript_id, elapsed)
+                return data
+            if status == "error":
+                error = data.get("error") or "Unknown error"
+                raise RuntimeError(f"Ошибка распознавания: {error}")
+
             logger.debug("Transcript %s status: %s (%.0fs elapsed)", transcript_id, status, elapsed)
             time.sleep(3)
 
@@ -227,25 +356,26 @@ async def transcribe_audio(wav_path: str) -> TranscriptionResult:
     # Step 3: Poll for result (blocking sleep inside, so run in thread)
     data = await asyncio.to_thread(_sync_poll_transcript, api_key, transcript_id)
 
-    # Step 4: Parse result
+    # Step 4: Parse result (normalize nullable API fields for silent/non-speech audio)
     utterances = []
-    if data.get("utterances"):
-        for u in data["utterances"]:
-            utterances.append(Utterance(
-                speaker=u["speaker"],
-                text=u["text"],
-                start_ms=u["start"],
-                end_ms=u["end"],
-            ))
+    for u in data.get("utterances") or []:
+        if not isinstance(u, dict):
+            continue
+        utterances.append(Utterance(
+            speaker=str(u.get("speaker") or "A"),
+            text=str(u.get("text") or ""),
+            start_ms=int(u.get("start") or 0),
+            end_ms=int(u.get("end") or 0),
+        ))
 
     speakers = {u.speaker for u in utterances}
 
     result = TranscriptionResult(
-        text=data.get("text", ""),
+        text=data.get("text") or "",
         utterances=utterances,
-        language=data.get("language_code", ""),
+        language=data.get("language_code") or "",
         speakers_count=len(speakers),
-        confidence=data.get("confidence", 0),
+        confidence=float(data.get("confidence") or 0.0),
     )
 
     return result
@@ -295,7 +425,7 @@ def format_transcription(
             body_parts.append(f"{emoji} {loc['speaker_label']} {speaker_num} [{ts}]\n{u.text}\n")
         body = "\n".join(body_parts)
     else:
-        body = result.text + "\n"
+        body = (result.text or "") + "\n"
 
     return header + body
 

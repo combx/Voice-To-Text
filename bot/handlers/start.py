@@ -1,5 +1,7 @@
 """Start command handler — greeting and access request."""
 
+import html
+
 from aiogram import Router, F
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
@@ -14,6 +16,9 @@ router = Router(name="start")
 async def cmd_start(message: Message, state: FSMContext | None = None, **kwargs) -> None:
     """Handle /start command — show greeting and access request button."""
     from bot.database.db import get_db
+
+    if message.from_user is None:
+        return
 
     await clear_active_naming_state(message.bot, state)
     
@@ -80,6 +85,9 @@ async def on_request_access(callback: CallbackQuery, **kwargs) -> None:
     """Handle access request button press."""
     from bot.database.db import get_db
 
+    if callback.from_user is None:
+        return
+
     config = kwargs.get("config") or load_config()
     db = get_db()
     user = await db.get_user(callback.from_user.id)
@@ -91,8 +99,9 @@ async def on_request_access(callback: CallbackQuery, **kwargs) -> None:
         elif user["status"] == "approved":
             await callback.answer("✅ У вас уже есть доступ.", show_alert=True)
             return
-        # status == "rejected" — allow re-request
-        await db.update_user_status(callback.from_user.id, "pending")
+        elif user["status"] == "rejected":
+            await callback.answer("❌ Ваш запрос на доступ был отклонён.", show_alert=True)
+            return
     else:
         # New user — add to database
         await db.add_user(
@@ -116,12 +125,17 @@ async def on_request_access(callback: CallbackQuery, **kwargs) -> None:
         ]
     ])
 
-    username_str = f"@{callback.from_user.username}" if callback.from_user.username else "нет"
+    safe_name = html.escape(callback.from_user.full_name or "", quote=False)
+    username_str = (
+        f"@{html.escape(callback.from_user.username, quote=False)}"
+        if callback.from_user.username
+        else "нет"
+    )
     await callback.bot.send_message(
         chat_id=config.bot.admin_id,
         text=(
             "🔔 Новый запрос на доступ!\n\n"
-            f"👤 Имя: {callback.from_user.full_name}\n"
+            f"👤 Имя: {safe_name}\n"
             f"📛 Username: {username_str}\n"
             f"🆔 ID: {callback.from_user.id}"
         ),
@@ -140,6 +154,9 @@ async def on_approve_user(callback: CallbackQuery, **kwargs) -> None:
     """Admin approves user access."""
     from bot.database.db import get_db
 
+    if callback.from_user is None:
+        return
+
     config = kwargs.get("config") or load_config()
     if callback.from_user.id != config.bot.admin_id:
         await callback.answer("Только админ может это делать.", show_alert=True)
@@ -150,8 +167,9 @@ async def on_approve_user(callback: CallbackQuery, **kwargs) -> None:
     await db.update_user_status(user_id, "approved")
 
     await callback.answer("Пользователь одобрен!")
+    base_text = html.escape(getattr(callback.message, "text", None) or "", quote=False)
     await callback.message.edit_text(
-        callback.message.text + "\n\n✅ Доступ одобрен."
+        base_text + "\n\n✅ Доступ одобрен."
     )
 
     # Notify user
@@ -175,6 +193,9 @@ async def on_reject_user(callback: CallbackQuery, **kwargs) -> None:
     """Admin rejects user access."""
     from bot.database.db import get_db
 
+    if callback.from_user is None:
+        return
+
     config = kwargs.get("config") or load_config()
     if callback.from_user.id != config.bot.admin_id:
         await callback.answer("Только админ может это делать.", show_alert=True)
@@ -185,8 +206,9 @@ async def on_reject_user(callback: CallbackQuery, **kwargs) -> None:
     await db.update_user_status(user_id, "rejected")
 
     await callback.answer("Пользователь отклонён.")
+    base_text = html.escape(getattr(callback.message, "text", None) or "", quote=False)
     await callback.message.edit_text(
-        callback.message.text + "\n\n❌ Доступ отклонён."
+        base_text + "\n\n❌ Доступ отклонён."
     )
 
     # Notify user
@@ -204,6 +226,9 @@ async def cmd_llmode(message: Message, state: FSMContext | None = None, **kwargs
     """Toggle LLM mode between free and paid."""
     from bot.database.db import get_db
 
+    if message.from_user is None:
+        return
+
     await clear_active_naming_state(message.bot, state)
     
     config = kwargs.get("config") or load_config()
@@ -218,7 +243,7 @@ async def cmd_llmode(message: Message, state: FSMContext | None = None, **kwargs
         await message.answer("❌ У вас нет доступа к этой команде.")
         return
 
-    parts = message.text.split()
+    parts = (message.text or message.caption or "").split()
     if len(parts) == 2 and parts[1].lower() in ("free", "paid"):
         new_mode = parts[1].lower()
         if user:

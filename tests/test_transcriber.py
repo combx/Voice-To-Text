@@ -108,6 +108,7 @@ async def test_transcribe_audio_retries_upload_polls_and_maps_utterances(monkeyp
     monkeypatch.setenv("ADMIN_ID", "1")
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", "aai-test-key")
     monkeypatch.setattr(transcriber.time, "sleep", lambda _: None)
+    monkeypatch.setattr(transcriber, "_UPLOAD_CHUNK_SIZE", 5)
 
     wav = tmp_path / "sample.wav"
     wav.write_bytes(b"RIFF-audio-bytes")
@@ -120,9 +121,13 @@ async def test_transcribe_audio_retries_upload_polls_and_maps_utterances(monkeyp
         nonlocal upload_attempts
         if url.endswith("/upload"):
             upload_attempts += 1
+            assert not isinstance(content, (bytes, bytearray))
+            chunks = list(content)
+            assert len(chunks) >= 3  # exercises multi-chunk streaming across retries
+            assert b"".join(chunks) == b"RIFF-audio-bytes"
+            assert headers["content-length"] == str(len(b"RIFF-audio-bytes"))
             if upload_attempts == 1:
                 raise httpx.ConnectError("transient drop")
-            assert content == b"RIFF-audio-bytes"
             return _fake_http_response(200, {"upload_url": "https://cdn.aai/audio.wav"})
         if url.endswith("/transcript"):
             transcript_payload.update(json)
@@ -196,6 +201,111 @@ async def test_transcribe_audio_propagates_upload_exhaustion_and_error_status(mo
 
     with pytest.raises(RuntimeError, match="Unsupported audio"):
         await transcribe_audio(str(wav))
+
+
+def test_poll_transcript_reuses_client_and_retries_transient_errors(monkeypatch):
+    monkeypatch.setattr(transcriber.time, "sleep", lambda _: None)
+
+    client_inits = 0
+    orig_client = httpx.Client
+
+    # Interleave 2 errors -> valid 'processing' -> 2 errors -> 'completed' with max_consecutive_errors=3
+    # (total 4 errors > 3, proving consecutive_errors resets to 0 on healthy poll)
+    responses = [
+        httpx.ReadTimeout("blip"),
+        _fake_http_response(502, text="Bad Gateway"),
+        _fake_http_response(200, {"status": "processing"}),
+        SimpleNamespace(
+            status_code=200,
+            text="not-json",
+            json=lambda: (_ for _ in ()).throw(ValueError("invalid json")),
+        ),
+        _fake_http_response(429, text="Rate limited"),
+        _fake_http_response(200, {"status": "completed", "text": "done"}),
+    ]
+
+    class _CountingClient:
+        def __init__(self, *args, **kwargs):
+            nonlocal client_inits
+            client_inits += 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, headers=None):
+            nxt = responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    monkeypatch.setattr(transcriber.httpx, "Client", _CountingClient)
+    data = transcriber._sync_poll_transcript("key", "tr-1", max_consecutive_errors=3)
+    assert data["text"] == "done"
+    assert client_inits == 1
+    assert responses == []
+
+    # Non-retriable 401 fails immediately without retrying
+    responses[:] = [_fake_http_response(401, text="Unauthorized")]
+    with pytest.raises(RuntimeError, match="401"):
+        transcriber._sync_poll_transcript("key", "tr-2", max_consecutive_errors=5)
+    assert responses == []
+
+    # Exceeding max_consecutive_errors aborts only after all 3 attempts are consumed
+    responses[:] = [_fake_http_response(503, text="down")] * 3
+    with pytest.raises(RuntimeError, match="503"):
+        transcriber._sync_poll_transcript("key", "tr-3", max_consecutive_errors=3)
+    assert responses == []
+
+    monkeypatch.setattr(transcriber.httpx, "Client", orig_client)
+
+
+async def test_transcribe_audio_normalizes_null_fields_for_silent_audio(monkeypatch, tmp_path):
+    monkeypatch.setenv("BOT_TOKEN", "tok")
+    monkeypatch.setenv("ADMIN_ID", "1")
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "aai-test-key")
+    monkeypatch.setattr(transcriber.time, "sleep", lambda _: None)
+
+    wav = tmp_path / "silent.wav"
+    wav.write_bytes(b"RIFF0000")
+
+    upload_statuses = iter([503, 200])
+    create_statuses = iter([429, 200])
+
+    def fake_post(self, url, headers=None, content=None, json=None):
+        if url.endswith("/upload"):
+            assert b"".join(content) == b"RIFF0000"
+            st = next(upload_statuses)
+            return _fake_http_response(st, {"upload_url": "https://cdn.aai/s.wav"}, text="err")
+        if url.endswith("/transcript"):
+            st = next(create_statuses)
+            return _fake_http_response(st, {"id": "tr-silent"}, text="rate")
+        raise AssertionError(url)
+
+    def fake_get(self, url, headers=None):
+        return _fake_http_response(
+            200,
+            {
+                "status": "completed",
+                "text": None,
+                "utterances": None,
+                "language_code": None,
+                "confidence": None,
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
+
+    res = await transcribe_audio(str(wav))
+    assert res.text == ""
+    assert res.utterances == []
+    assert res.language == ""
+    assert res.speakers_count == 0
+    assert res.confidence == 0.0
+    assert "📝 Transcription" in format_transcription(res, "silent.ogg", "0:05")
 
 
 def test_poll_transcript_raises_on_max_wait_timeout(monkeypatch):

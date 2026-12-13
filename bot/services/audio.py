@@ -1,12 +1,17 @@
 """Audio extraction and conversion service using FFmpeg."""
 
 import asyncio
+import contextlib
 import logging
 import os
 import tempfile
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+FFMPEG_TIMEOUT_SECONDS = 300.0
+FFPROBE_TIMEOUT_SECONDS = 30.0
 
 # Supported input formats
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma", ".opus", ".oga"}
@@ -34,7 +39,22 @@ def get_file_type(filename: str) -> str:
     return "unknown"
 
 
-async def extract_audio(input_path: str, output_path: str = None) -> str:
+async def _terminate_process(process: asyncio.subprocess.Process) -> None:
+    """Kill and reap a subprocess cleanly after timeout or cancellation."""
+    if process.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        process.kill()
+    with contextlib.suppress(Exception):
+        await process.wait()
+
+
+async def extract_audio(
+    input_path: str,
+    output_path: str = None,
+    *,
+    timeout_seconds: float = FFMPEG_TIMEOUT_SECONDS,
+) -> str:
     """Extract audio from media file and convert to WAV 16kHz mono.
 
     This format is optimal for speech recognition APIs.
@@ -42,28 +62,30 @@ async def extract_audio(input_path: str, output_path: str = None) -> str:
     Args:
         input_path: Path to input media file.
         output_path: Optional path for output WAV file.
-                     If not provided, generates a temp path.
+                     If not provided, generates a unique temp path.
+        timeout_seconds: Maximum wall-clock seconds for FFmpeg conversion.
 
     Returns:
         Path to the extracted WAV file.
 
     Raises:
-        RuntimeError: If FFmpeg conversion fails.
+        RuntimeError: If FFmpeg conversion fails or times out.
     """
     if output_path is None:
-        # Generate output path in temp directory
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
         stem = Path(input_path).stem
-        output_path = str(TEMP_DIR / f"{stem}_{os.getpid()}.wav")
+        output_path = str(TEMP_DIR / f"{stem}_{uuid.uuid4().hex}.wav")
 
     cmd = [
         "ffmpeg",
-        "-loglevel", "error", # suppress warning spam
+        "-loglevel", "error",  # suppress warning spam
+        "-protocol_whitelist", "file",
         "-i", input_path,
-        "-vn",              # no video
+        "-vn",                   # no video
         "-acodec", "pcm_s16le",  # 16-bit PCM
-        "-ar", "16000",     # 16kHz sample rate (optimal for STT)
-        "-ac", "1",         # mono
-        "-y",               # overwrite output
+        "-ar", "16000",          # 16kHz sample rate (optimal for STT)
+        "-ac", "1",              # mono
+        "-y",                    # overwrite output
         output_path,
     ]
 
@@ -74,10 +96,23 @@ async def extract_audio(input_path: str, output_path: str = None) -> str:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await process.communicate()
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(), timeout=timeout_seconds
+        )
+    except asyncio.TimeoutError as e:
+        await _terminate_process(process)
+        cleanup_temp_file(output_path)
+        logger.error("FFmpeg timed out after %.0fs for %s", timeout_seconds, input_path)
+        raise RuntimeError("FFmpeg conversion timed out") from e
+    except BaseException:
+        await _terminate_process(process)
+        cleanup_temp_file(output_path)
+        raise
 
     if process.returncode != 0:
-        error_msg = stderr.decode().strip()
+        cleanup_temp_file(output_path)
+        error_msg = stderr.decode("utf-8", errors="replace").strip()
         logger.error("FFmpeg error: %s", error_msg)
         raise RuntimeError(f"FFmpeg conversion failed: {error_msg[:200]}")
 
@@ -85,7 +120,11 @@ async def extract_audio(input_path: str, output_path: str = None) -> str:
     return output_path
 
 
-async def get_audio_duration(file_path: str) -> float:
+async def get_audio_duration(
+    file_path: str,
+    *,
+    timeout_seconds: float = FFPROBE_TIMEOUT_SECONDS,
+) -> float:
     """Get duration of audio/video file in seconds using ffprobe.
 
     Returns:
@@ -94,25 +133,37 @@ async def get_audio_duration(file_path: str) -> float:
     cmd = [
         "ffprobe",
         "-v", "error",
+        "-protocol_whitelist", "file",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
         file_path,
     ]
 
+    process = None
     try:
         process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await process.communicate()
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(), timeout=timeout_seconds
+        )
 
         if process.returncode == 0:
-            duration = float(stdout.decode().strip())
+            duration = float(stdout.decode("utf-8", errors="replace").strip())
             logger.info("File duration: %.1f seconds", duration)
             return duration
+    except asyncio.TimeoutError:
+        if process is not None:
+            await _terminate_process(process)
+        logger.warning("ffprobe timed out after %.0fs for %s", timeout_seconds, file_path)
     except (ValueError, OSError) as e:
         logger.warning("Could not determine file duration: %s", e)
+    except BaseException:
+        if process is not None:
+            await _terminate_process(process)
+        raise
 
     return 0.0
 

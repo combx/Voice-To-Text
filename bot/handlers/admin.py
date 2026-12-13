@@ -1,14 +1,19 @@
 """Admin command handlers."""
 
+import html
+
 from aiogram import Router
 from aiogram.filters import Command, BaseFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 from bot.config import load_config
 from bot.handlers.media import clear_active_naming_state
+from bot.services.transcriber import split_message
 
 class IsAdminFilter(BaseFilter):
     async def __call__(self, message: Message, **kwargs) -> bool:
+        if message.from_user is None:
+            return False
         config = kwargs.get("config") or load_config()
         return message.from_user.id == config.bot.admin_id
 
@@ -39,14 +44,21 @@ async def cmd_users(message: Message, state: FSMContext | None = None) -> None:
     lines = ["📋 <b>Список пользователей:</b>\n"]
     for user in users:
         emoji = status_emoji.get(user["status"], "❓")
-        username = f"@{user['username']}" if user["username"] else "—"
+        safe_name = html.escape(str(user.get("full_name") or ""), quote=False)
+        safe_username = (
+            f"@{html.escape(str(user['username']), quote=False)}"
+            if user.get("username")
+            else "—"
+        )
+        safe_status = html.escape(str(user.get("status") or ""), quote=False)
         lines.append(
-            f"{emoji} {user['full_name']} ({username})\n"
+            f"{emoji} {safe_name} ({safe_username})\n"
             f"   ID: <code>{user['user_id']}</code> | "
-            f"Статус: {user['status']}"
+            f"Статус: {safe_status}"
         )
 
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    for chunk in split_message("\n".join(lines), max_len=4096):
+        await message.answer(chunk, parse_mode="HTML")
 
 
 @router.message(Command("approve"))
@@ -56,9 +68,9 @@ async def cmd_approve(message: Message, state: FSMContext | None = None) -> None
 
     await clear_active_naming_state(message.bot, state)
 
-    parts = message.text.split()
+    parts = (message.text or message.caption or "").split()
     if len(parts) != 2:
-        await message.answer("Использование: /approve <user_id>")
+        await message.answer("Использование: /approve &lt;user_id&gt;")
         return
 
     try:
@@ -74,7 +86,8 @@ async def cmd_approve(message: Message, state: FSMContext | None = None) -> None
         return
 
     await db.update_user_status(user_id, "approved")
-    await message.answer(f"✅ Пользователь {user['full_name']} одобрен.")
+    safe_name = html.escape(str(user.get("full_name") or ""), quote=False)
+    await message.answer(f"✅ Пользователь {safe_name} одобрен.")
 
     try:
         await message.bot.send_message(
@@ -92,9 +105,9 @@ async def cmd_revoke(message: Message, state: FSMContext | None = None) -> None:
 
     await clear_active_naming_state(message.bot, state)
 
-    parts = message.text.split()
+    parts = (message.text or message.caption or "").split()
     if len(parts) != 2:
-        await message.answer("Использование: /revoke <user_id>")
+        await message.answer("Использование: /revoke &lt;user_id&gt;")
         return
 
     try:
@@ -110,7 +123,8 @@ async def cmd_revoke(message: Message, state: FSMContext | None = None) -> None:
         return
 
     await db.update_user_status(user_id, "rejected")
-    await message.answer(f"🚫 Доступ пользователя {user['full_name']} отозван.")
+    safe_name = html.escape(str(user.get("full_name") or ""), quote=False)
+    await message.answer(f"🚫 Доступ пользователя {safe_name} отозван.")
 
 
 @router.message(Command("stats"))

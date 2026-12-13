@@ -140,26 +140,25 @@ def build_transcription_keyboard(
     return builder.as_markup()
 
 async def _download_telegram_file(bot: Bot, file_id: str, suffix: str = ".ogg") -> tuple[str, float]:
-    """Download a file from Telegram.
-    
-    Now uses a standard download approach as the network issue with 
-    transparent proxies is resolved by switching to gRPC transport.
-    """
+    """Download a file from Telegram to a unique temp path, cleaning up on any failure."""
     logger.info("Getting file info for file_id %s", file_id)
     file_info = await bot.get_file(file_id, request_timeout=30)
-    file_path = str(TEMP_DIR / f"{file_id}{suffix}")
-    
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    file_path = str(TEMP_DIR / f"dl_{uuid.uuid4().hex}{suffix}")
+
     t0 = time.monotonic()
     try:
         await bot.download(file=file_info, destination=file_path)
         actual = Path(file_path).stat().st_size
         if actual == 0:
             raise RuntimeError(f"Downloaded file is empty: {file_path}")
-            
+
         elapsed = time.monotonic() - t0
         logger.info("Download complete: %s (%d bytes, %.1fs)", file_path, actual, elapsed)
-    except Exception as e:
-        logger.exception("Download failed: %s", e)
+    except BaseException as e:
+        cleanup_temp_file(file_path)
+        from bot.main import redact_bot_tokens
+        logger.error("Download failed for file_id=%s: %s", file_id, redact_bot_tokens(str(e)))
         raise
 
     return file_path, elapsed
@@ -180,7 +179,10 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
 
     Downloads → extracts audio → saves metadata → sends status updates.
     """
-    config = kwargs.get("config") if kwargs else load_config()
+    if message.from_user is None:
+        return
+
+    config = kwargs.get("config") or load_config()
     db = get_db()
     wav_path = None
 
@@ -310,11 +312,16 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
                 text_parts.append(f"{emoji} {speaker_label} {speaker_num} [{ts}]\n{u.text}")
             text_for_llm = "\n\n".join(text_parts)
         else:
-            text_for_llm = result.text
+            text_for_llm = result.text or ""
+
+        if not text_for_llm.strip():
+            await message.answer(
+                f"🔇 Речь в аудио не обнаружена.\n📁 {safe_file_name}"
+            )
+            return
 
         # Save raw text to DB for translation later
-        if text_for_llm:
-            await db.save_raw_text(transcription_id, text_for_llm)
+        await db.save_raw_text(transcription_id, text_for_llm)
 
         llm_result = None
         detected_names: dict[str, str] = {}
@@ -516,7 +523,13 @@ async def _handle_media_item(
         await _process_media(message, input_path, file_name, actual_file_type, file_size, dl_time, **kwargs)
         
     except Exception as e:
-        logger.error("FATAL ERROR in handle_%s: %s", file_type, e, exc_info=True)
+        from bot.main import redact_bot_tokens
+        logger.error(
+            "FATAL ERROR in handle_%s: %s",
+            file_type,
+            redact_bot_tokens(str(e)),
+            exc_info=True,
+        )
         await message.answer("❌ Произошла ошибка при скачивании файла.")
 
 
@@ -1014,6 +1027,8 @@ async def handle_rename_command_interrupt(message: Message, state: FSMContext) -
 @router.message(StateFilter(SpeakerNamingStates.waiting_for_name), F.text)
 async def handle_rename_text_input(message: Message, state: FSMContext, **kwargs) -> None:
     """Validate and record a speaker name entered during the step-by-step dialog."""
+    if message.from_user is None:
+        return
     config = kwargs.get("config") or load_config()
     if not await is_user_id_authorized(message.from_user.id, config):
         await clear_active_naming_state(message.bot, state)

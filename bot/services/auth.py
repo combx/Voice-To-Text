@@ -24,6 +24,9 @@ async def is_user_authorized(message: Message, config=None) -> bool:
 
     Returns True for admin and approved users.
     """
+    if message.from_user is None:
+        return False
+
     if config is None:
         config = load_config()
 
