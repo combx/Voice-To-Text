@@ -4,14 +4,25 @@
 from __future__ import annotations
 
 import argparse
+import http.client
+import json
+import logging
+import os
 import re
 import sqlite3
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 BACKUP_NAME_RE = re.compile(r"^bot_(\d{8})_(\d{6})(?:_(\d+))?\.db$")
+_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+_VALID_BOT_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]+$")
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_LOG_MAX_BYTES = 512 * 1024  # 512 KiB
+DEFAULT_LOG_BACKUPS = 2
 
 
 def _backup_sort_key(path: Path) -> tuple[str, str, int]:
@@ -153,6 +164,139 @@ def restore_sqlite(backup_path: Path, target_db_path: Path) -> None:
         raise
 
 
+def _redact_secret(text: str, token: str = "") -> str:
+    redacted = _BOT_TOKEN_RE.sub("bot<REDACTED>", text)
+    if token:
+        redacted = redacted.replace(token, "<REDACTED>")
+    return redacted
+
+
+def _read_dotenv_values(env_path: Path) -> dict[str, str]:
+    """Read KEY=VALUE pairs from a .env file using stdlib only (no external deps)."""
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return values
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        else:
+            # Strip unquoted inline comments (preceded by whitespace), matching python-dotenv
+            hash_idx = val.find(" #")
+            if hash_idx == -1:
+                hash_idx = val.find("\t#")
+            if hash_idx != -1:
+                val = val[:hash_idx].rstrip()
+        if key:
+            values[key] = val
+    return values
+
+
+def _resolve_alert_credentials(env_file: Path) -> tuple[str, int] | None:
+    """Resolve and validate (BOT_TOKEN, ADMIN_ID) from process env or .env file."""
+    env_values = _read_dotenv_values(env_file)
+    token = (os.getenv("BOT_TOKEN") or env_values.get("BOT_TOKEN") or "").strip()
+    admin_raw = (os.getenv("ADMIN_ID") or env_values.get("ADMIN_ID") or "").strip()
+    if not token or not admin_raw:
+        return None
+    if not _VALID_BOT_TOKEN_RE.fullmatch(token):
+        return None
+    try:
+        admin_id = int(admin_raw)
+    except ValueError:
+        return None
+    return token, admin_id
+
+
+def _emit_warning(msg: str, file_logger: logging.Logger | None = None) -> None:
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} | Warning: {msg}", file=sys.stderr)
+    if file_logger:
+        file_logger.warning(msg)
+
+
+def send_telegram_alert(
+    message_text: str,
+    *,
+    env_file: Path,
+    timeout_seconds: float = 15.0,
+    file_logger: logging.Logger | None = None,
+) -> bool:
+    """Send a failure alert via Telegram Bot API using stdlib urllib (never logs secrets)."""
+    creds = _resolve_alert_credentials(env_file)
+    if creds is None:
+        _emit_warning(
+            f"Telegram backup alert skipped: valid BOT_TOKEN/ADMIN_ID not found in env or {env_file}",
+            file_logger,
+        )
+        return False
+
+    token, admin_id = creds
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": admin_id, "text": message_text}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+        safe_err = _redact_secret(str(exc), token)
+        _emit_warning(f"failed to send Telegram backup alert: {safe_err}", file_logger)
+        return False
+
+
+def _configure_file_logger(
+    log_file: Path | None,
+    *,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    backup_count: int = DEFAULT_LOG_BACKUPS,
+) -> logging.Logger | None:
+    """Configure an isolated rotating file logger when --log-file is requested."""
+    if log_file is None:
+        return None
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log = logging.getLogger(f"backup_db.{id(log_file)}")
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    for handler in list(log.handlers):
+        handler.close()
+        log.removeHandler(handler)
+    handler = RotatingFileHandler(
+        log_file,
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+    log.addHandler(handler)
+    return log
+
+
+def _close_logger(log: logging.Logger | None) -> None:
+    if log is None:
+        return
+    for handler in list(log.handlers):
+        handler.close()
+        log.removeHandler(handler)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Online SQLite backup and verified restore for VoiceToText Bot."
@@ -181,26 +325,89 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Restore this backup file into --db (stop the bot container first)",
     )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="Optional rotating log file path (e.g. backups/backup.log)",
+    )
+    parser.add_argument(
+        "--log-max-bytes",
+        type=int,
+        default=DEFAULT_LOG_MAX_BYTES,
+        help=f"Max bytes before rotating --log-file (default: {DEFAULT_LOG_MAX_BYTES})",
+    )
+    parser.add_argument(
+        "--log-backups",
+        type=int,
+        default=DEFAULT_LOG_BACKUPS,
+        help=f"Number of rotated log files to retain (default: {DEFAULT_LOG_BACKUPS})",
+    )
+    parser.add_argument(
+        "--notify-on-error",
+        action="store_true",
+        help="Send a Telegram alert to ADMIN_ID on backup/restore failure",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=REPO_ROOT / ".env",
+        help="Path to .env file used for BOT_TOKEN and ADMIN_ID when --notify-on-error is set",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    file_logger: logging.Logger | None = None
     try:
+        try:
+            file_logger = _configure_file_logger(
+                args.log_file,
+                max_bytes=max(1024, args.log_max_bytes),
+                backup_count=max(0, args.log_backups),
+            )
+        except OSError as exc:
+            print(
+                f"{datetime.now():%Y-%m-%d %H:%M:%S} | Warning: could not open log file "
+                f"{args.log_file}: {exc}",
+                file=sys.stderr,
+            )
+
         if args.restore is not None:
             restore_sqlite(args.restore, args.db)
-            print(f"Restored verified backup {args.restore} -> {args.db}")
+            msg = f"Restored verified backup {args.restore} -> {args.db}"
+            if file_logger:
+                file_logger.info(msg)
+            else:
+                print(f"{datetime.now():%Y-%m-%d %H:%M:%S} | {msg}")
             return 0
 
         backup_path, pruned = backup_sqlite(args.db, args.backup_dir, keep=args.keep)
-        print(
+        msg = (
             f"Backup created and verified: {backup_path} "
             f"(pruned {len(pruned)} old backup(s), keeping up to {args.keep})"
         )
+        if file_logger:
+            file_logger.info(msg)
+        else:
+            print(f"{datetime.now():%Y-%m-%d %H:%M:%S} | {msg}")
         return 0
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        err_msg = f"Error: {exc}"
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} | {err_msg}", file=sys.stderr)
+        if file_logger:
+            file_logger.error(err_msg)
+        if args.notify_on_error:
+            alert_text = (
+                "⚠️ VoiceToText Bot: ошибка резервного копирования SQLite\n\n"
+                f"База: {args.db}\n"
+                f"Причина: {str(exc)[:400]}"
+            )
+            send_telegram_alert(alert_text, env_file=args.env_file, file_logger=file_logger)
         return 1
+    finally:
+        _close_logger(file_logger)
 
 
 if __name__ == "__main__":

@@ -5,18 +5,22 @@ import contextlib
 import logging
 import re
 import sys
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
 from aiogram.types import CallbackQuery, Message, TelegramObject
+from dotenv import load_dotenv
 
 from bot.config import load_config
 from bot.database.db import Database, get_db
+from bot.healthcheck import HEARTBEAT_FILE, HEARTBEAT_MAX_AGE_SECONDS, write_heartbeat
 
 RAW_TEXT_RETENTION_DAYS = 180
 CLEANUP_INTERVAL_SECONDS = 86400
+HEARTBEAT_INTERVAL_SECONDS = 30.0
 _BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
 
 
@@ -85,6 +89,20 @@ def configure_logging(level_name: str, secret_tokens: tuple[str, ...] = ()) -> N
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+async def _periodic_heartbeat(
+    path: Path = HEARTBEAT_FILE,
+    interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
+) -> None:
+    """Periodically touch the heartbeat file so Docker HEALTHCHECK detects frozen event loops."""
+    logger = logging.getLogger(__name__)
+    while True:
+        try:
+            write_heartbeat(path)
+        except Exception:
+            logger.warning("Failed to update heartbeat file %s", path, exc_info=True)
+        await asyncio.sleep(interval_seconds)
+
+
 async def _periodic_raw_text_cleanup(
     db: Database,
     retention_days: int = RAW_TEXT_RETENTION_DAYS,
@@ -110,6 +128,7 @@ async def _periodic_raw_text_cleanup(
 
 async def main() -> None:
     """Initialize and start the bot."""
+    load_dotenv()
     config = load_config()
 
     # Configure logging with bot-token redaction
@@ -165,15 +184,21 @@ async def main() -> None:
     dp.include_router(media.router)
 
     cleanup_task = asyncio.create_task(_periodic_raw_text_cleanup(db))
+    heartbeat_task = asyncio.create_task(_periodic_heartbeat())
 
     # Start polling (allow 20s to drain finishing handlers inside Docker's 30s stop_grace_period)
     logger.info("Bot starting...")
     try:
         await dp.start_polling(bot, tasks_shutdown_timeout=20.0)
     finally:
+        heartbeat_task.cancel()
         cleanup_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+        with contextlib.suppress(asyncio.CancelledError):
             await cleanup_task
+        with contextlib.suppress(OSError):
+            HEARTBEAT_FILE.unlink(missing_ok=True)
         await bot.session.close()
 
 

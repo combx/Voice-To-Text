@@ -74,6 +74,10 @@ class YouTubeFetchError(YouTubeError):
     """Transient network, timeout, HTTP 429, soft-block, or SSRF/size error."""
 
 
+class YouTubeAuthError(YouTubeFetchError):
+    """YouTube rejected request with LOGIN_REQUIRED / bot verification (cookies expired or missing)."""
+
+
 @dataclass
 class YouTubeLinkParseResult:
     """Result of scanning a message for YouTube URLs."""
@@ -624,6 +628,7 @@ def _sync_extract_youtube_info(
         "ignore_no_formats_error": True,
         "check_formats": False,
         "noplaylist": True,
+        "cachedir": False,
         "quiet": True,
         "logger": collector,
         "socket_timeout": 15,
@@ -631,12 +636,30 @@ def _sync_extract_youtube_info(
     if cookies_file:
         try:
             cookie_text = Path(cookies_file).read_text(encoding="utf-8")
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             logger.warning("Could not read YouTube cookies file %s: %s", cookies_file, e)
         else:
             if cookie_text.strip():
                 # Pass an in-memory StringIO buffer so yt-dlp never writes back to read-only mounts
                 ydl_opts["cookiefile"] = io.StringIO(cookie_text)
+
+    auth_markers = (
+        "sign in to confirm you're",
+        "sign in to confirm you\u2019re",
+        "not a bot",
+        "login_required",
+        "cookies are no longer valid",
+    )
+    unavailable_markers = (
+        "private video",
+        "video unavailable",
+        "has been removed",
+        "sign in to confirm your age",
+        "age-restricted",
+        "members-only",
+        "account associated with this video has been terminated",
+        "this video is not available",
+    )
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -648,20 +671,10 @@ def _sync_extract_youtube_info(
             for marker in ("this live event will begin", "premieres in", "is live")
         ):
             raise YouTubeLiveStreamError(str(e)) from e
-        if any(
-            marker in msg_lower
-            for marker in (
-                "private video",
-                "video unavailable",
-                "has been removed",
-                "sign in to confirm your age",
-                "age-restricted",
-                "members-only",
-                "account associated with this video has been terminated",
-                "this video is not available",
-            )
-        ):
+        if any(marker in msg_lower for marker in unavailable_markers):
             raise YouTubeVideoUnavailableError(str(e)) from e
+        if any(marker in msg_lower for marker in auth_markers):
+            raise YouTubeAuthError(str(e)) from e
         raise YouTubeFetchError(str(e)) from e
 
     if not isinstance(info, dict):
@@ -670,24 +683,13 @@ def _sync_extract_youtube_info(
     # ignore_no_formats_error can downgrade LOGIN_REQUIRED / bot checks into warnings + empty captions
     if not (info.get("subtitles") or {}) and not (info.get("automatic_captions") or {}):
         joined_warnings = " ".join(collector.messages).lower()
-        if any(
-            marker in joined_warnings
-            for marker in ("sign in to confirm you", "not a bot", "login_required")
-        ):
+        if any(marker in joined_warnings for marker in unavailable_markers):
+            raise YouTubeVideoUnavailableError("Video unavailable or restricted")
+        if any(marker in joined_warnings for marker in auth_markers):
             logger.warning(
                 "YouTube metadata fetch blocked by bot/login check for %s", canonical_url
             )
-            raise YouTubeFetchError("YouTube requires authentication / bot verification")
-        if any(
-            marker in joined_warnings
-            for marker in (
-                "private video",
-                "video unavailable",
-                "sign in to confirm your age",
-                "members-only",
-            )
-        ):
-            raise YouTubeVideoUnavailableError("Video unavailable or restricted")
+            raise YouTubeAuthError("YouTube requires authentication / bot verification")
 
     return info
 

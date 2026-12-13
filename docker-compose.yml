@@ -4,8 +4,16 @@ services:
     container_name: voicetotext-bot
     restart: unless-stopped
     stop_grace_period: 30s
+    read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 1g
+    cpus: "2.0"
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=512m,mode=1777,noexec,nosuid,nodev
     logging:
       driver: json-file
       options:

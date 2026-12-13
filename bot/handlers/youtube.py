@@ -4,7 +4,9 @@ import asyncio
 import contextlib
 import html
 import logging
+import time
 import uuid
+from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
@@ -26,6 +28,7 @@ from bot.services.formatter import (
 )
 from bot.services.transcriber import LOCALIZATIONS, _get_language_name, split_message
 from bot.services.youtube import (
+    YouTubeAuthError,
     YouTubeDurationExceededError,
     YouTubeFetchError,
     YouTubeLiveStreamError,
@@ -42,6 +45,57 @@ logger = logging.getLogger(__name__)
 router = Router(name="youtube")
 
 LONG_SUBTITLES_THRESHOLD = 4000
+YOUTUBE_AUTH_ALERT_COOLDOWN_SECONDS = 12 * 3600.0
+_last_youtube_auth_alert_at: float | None = None
+
+
+async def _maybe_notify_admin_youtube_auth(
+    bot,
+    admin_id: int,
+    reason: str,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Send a rate-limited Telegram alert to admin when YouTube cookies fail or expire."""
+    global _last_youtube_auth_alert_at
+
+    if not bot or not admin_id:
+        return False
+
+    current = time.monotonic() if now is None else now
+    if (
+        _last_youtube_auth_alert_at is not None
+        and (current - _last_youtube_auth_alert_at) < YOUTUBE_AUTH_ALERT_COOLDOWN_SECONDS
+    ):
+        return False
+
+    safe_reason = html.escape(reason[:300], quote=False)
+    try:
+        await bot.send_message(
+            admin_id,
+            "⚠️ <b>Проблема с авторизацией YouTube (cookies)</b>\n\n"
+            f"Причина: {safe_reason}\n"
+            "Проверьте или обновите файл cookies.txt на сервере.",
+        )
+    except Exception:
+        logger.warning("Failed to send YouTube auth alert to admin %s", admin_id, exc_info=True)
+        return False
+
+    _last_youtube_auth_alert_at = current
+    return True
+
+
+def _check_cookies_file_readable(cookies_file: str) -> str | None:
+    """Return an error reason if a configured cookies file is missing, unreadable, or empty."""
+    if not cookies_file:
+        return None
+    try:
+        content = Path(cookies_file).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return f"Не удалось прочитать YOUTUBE_COOKIES_FILE ({exc.__class__.__name__})"
+    if not content.strip():
+        return "Файл YOUTUBE_COOKIES_FILE пустой"
+    return None
 
 
 def _build_youtube_header(
@@ -110,11 +164,20 @@ async def handle_youtube_link(
 
     await message.answer("🔍 Получаю субтитры с YouTube...")
 
+    cookies_file = config.app.youtube_cookies_file or None
+    if cookies_file:
+        cookie_problem = _check_cookies_file_readable(cookies_file)
+        if cookie_problem:
+            logger.warning("Configured YouTube cookies problem: %s", cookie_problem)
+            await _maybe_notify_admin_youtube_auth(
+                message.bot, config.bot.admin_id, cookie_problem
+            )
+
     try:
         yt = await fetch_youtube_subtitles(
             parsed.video_id,
             max_duration_seconds=config.app.max_audio_duration,
-            cookies_file=config.app.youtube_cookies_file or None,
+            cookies_file=cookies_file,
         )
     except YouTubeLiveStreamError:
         await message.answer(
@@ -134,6 +197,16 @@ async def handle_youtube_link(
     except YouTubeVideoUnavailableError:
         await message.answer(
             "❌ Видео недоступно, приватное или требует подтверждения возраста."
+        )
+        return
+    except YouTubeAuthError as e:
+        await _maybe_notify_admin_youtube_auth(
+            message.bot,
+            config.bot.admin_id,
+            f"YouTube запросил авторизацию / проверку на бота ({str(e)[:200]})",
+        )
+        await message.answer(
+            "❌ Не удалось получить субтитры с YouTube. Попробуйте позже."
         )
         return
     except YouTubeFetchError:
