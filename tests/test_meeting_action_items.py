@@ -146,6 +146,7 @@ async def test_db(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def reset_formatter_cache(monkeypatch):
     monkeypatch.setattr(formatter, "_cached_free_models", [])
+    monkeypatch.setattr(formatter, "_cached_free_models_expires_at", None)
     monkeypatch.setenv("BOT_TOKEN", "test-token")
     monkeypatch.setenv("ADMIN_ID", "999")
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", "test-aai")
@@ -413,7 +414,7 @@ async def test_detect_and_extract_budgets_exhaustion_and_en_empty_rendering(monk
     assert "No explicit decisions or action items" in rendered_empty
 
     km, dec, items, det = formatter._parse_action_items_payload(
-        json.dumps({"action_items": ["Send report to Alice"], "decisions": []}),
+        json.dumps({"key_moments": [], "action_items": ["Send report to Alice"], "decisions": []}),
         speakers_count=1,
     )
     assert km == [] and dec == [] and det == {}
@@ -423,6 +424,211 @@ async def test_detect_and_extract_budgets_exhaustion_and_en_empty_rendering(monk
     )
     assert "📋 Meeting Outcomes & Action Items" in rendered_en
     assert "• Send report to Alice" in rendered_en
+
+
+async def test_json_mode_retry_extract_object_strict_schema_bullets_list_assignee_and_excerpt(
+    monkeypatch,
+):
+    # 1. response_format={"type": "json_object"} sent first; HTTP 400 retries once without it
+    seen_payloads = []
+
+    def fake_post(self, url, headers=None, json=None):
+        seen_payloads.append(dict(json))
+        if len(seen_payloads) == 1:
+            return SimpleNamespace(status_code=400, text="response_format unsupported", json=lambda: {})
+        content = (
+            "<think>Checking names and tasks</think>\n"
+            "Here is the JSON result:\n"
+            + json_module.dumps(
+                {
+                    "detected_speakers": {"1": "Иван"},
+                    "key_moments": ["• Обсудили план {Q4}", "- Утвердили бюджет"],
+                    "decisions": ["* Переходим на новый сервер"],
+                    "action_items": [
+                        {
+                            "task": "• Подготовить релиз",
+                            "assignee": ["Иван", "Мария", "не указан"],
+                            "deadline": "пятница",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            + "\nHope this helps!"
+        )
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": content}}]},
+        )
+
+    json_module = json
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    res = await formatter.extract_meeting_action_items(
+        "🔵 Спикер 1 [00:00]\nПривет, я Иван. Готовим релиз вместе с Марией.",
+        language="ru",
+        speakers_count=2,
+        models=["m1:free"],
+    )
+    assert res.error == ""
+    assert res.model_used == "m1:free"
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0].get("response_format") == {"type": "json_object"}
+    assert "response_format" not in seen_payloads[1]
+    assert res.key_moments == ["Обсудили план {Q4}", "Утвердили бюджет"]
+    assert res.decisions == ["Переходим на новый сервер"]
+    assert res.action_items == [
+        {"task": "Подготовить релиз", "assignee": "Иван, Мария", "deadline": "пятница"}
+    ]
+    assert res.detected_speakers == {"1": "Иван"}
+
+    # 2. Strict schema rejects partial hallucinated keys and non-string section entries
+    with pytest.raises(ValueError, match="missing required top-level section keys"):
+        formatter._parse_action_items_payload(
+            json.dumps({"key_moments": ["Only one key"], "tasks": ["Wrong key name"]}),
+            speakers_count=2,
+        )
+    with pytest.raises(ValueError, match="entries must be strings"):
+        formatter._parse_action_items_payload(
+            json.dumps({"key_moments": [{"nested": "bad"}], "decisions": [], "action_items": []}),
+            speakers_count=2,
+        )
+    with pytest.raises(ValueError, match="entries must be objects or strings"):
+        formatter._parse_action_items_payload(
+            json.dumps({"key_moments": [], "decisions": [], "action_items": [123]}),
+            speakers_count=2,
+        )
+
+    # 3. detect_speaker_names bounds huge transcripts to SPEAKER_DETECT_MAX_CHARS preserving start & end
+    #    and sends response_format={"type": "json_object"} on its initial call.
+    captured_payloads = []
+
+    def capture_detect(self, url, headers=None, json=None):
+        captured_payloads.append(dict(json))
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": '{"detected_speakers": {"1": "Анна"}}'}}]},
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", capture_detect)
+    huge_transcript = (
+        "🔵 Спикер 1 [00:00]\nПривет, я Анна. "
+        + ("Длинное обсуждение деталей проекта. " * 600)
+        + "\n\n🟢 Спикер 2 [59:00]\nСпасибо, Анна, до связи!"
+    )
+    assert len(huge_transcript) > formatter.SPEAKER_DETECT_MAX_CHARS
+    detected = await formatter.detect_speaker_names(
+        huge_transcript, speakers_count=2, models=["m1:free"]
+    )
+    assert detected == {"1": "Анна"}
+    assert captured_payloads[0].get("response_format") == {"type": "json_object"}
+    prompt0 = captured_payloads[0]["messages"][0]["content"]
+    assert "[...]" in prompt0
+    assert "Привет, я Анна." in prompt0
+    assert "до связи!" in prompt0
+    assert len(prompt0) < formatter.SPEAKER_DETECT_MAX_CHARS + 2000
+
+    # 4. HTTP 422 retry strips response_format; if retry also fails, cleanly advances to m2:free
+    retry_calls = []
+
+    def fake_422_then_fallback(self, url, headers=None, json=None):
+        retry_calls.append((json["model"], "response_format" in json))
+        if json["model"] == "m1:free":
+            return SimpleNamespace(status_code=422, text="unprocessable", json=lambda: {})
+        if json["model"] == "m2:free" and "response_format" in json:
+            return SimpleNamespace(status_code=422, text="unsupported response_format", json=lambda: {})
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json_module.dumps(
+                                {
+                                    "detected_speakers": {},
+                                    "key_moments": ["Созвон завершён"],
+                                    "decisions": [],
+                                    "action_items": [],
+                                },
+                                ensure_ascii=False,
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", fake_422_then_fallback)
+    res_422 = await formatter.extract_meeting_action_items(
+        "[00:00] Короткий созвон без спикеров.",
+        language="ru",
+        speakers_count=0,
+        models=["m1:free", "m2:free"],
+    )
+    assert res_422.error == ""
+    assert res_422.model_used == "m2:free"
+    assert retry_calls == [
+        ("m1:free", True),
+        ("m1:free", False),
+        ("m2:free", True),
+        ("m2:free", False),
+    ]
+
+    # 5. _extract_json_object handles unbalanced braces/escaped quotes inside JSON strings,
+    #    non-JSON {prose} before/after, prose-wrapped fences, and pathological inputs in O(N) time.
+    tricky_json = json.dumps(
+        {"detected_speakers": {"1": 'Аня "lead" } {'}, "key_moments": [], "decisions": [], "action_items": []},
+        ensure_ascii=False,
+    )
+    wrapped_prose = f'Note {{not json}} before "quote" {tricky_json} and {{trailing note}}'
+    assert json.loads(formatter._extract_json_object(wrapped_prose))["detected_speakers"] == {"1": 'Аня "lead" } {'}
+
+    fenced_with_prose = f"Sure! Here is the output:\n```json\n{tricky_json}\n```\nDone."
+    assert json.loads(formatter._extract_json_object(fenced_with_prose))["detected_speakers"] == {"1": 'Аня "lead" } {'}
+
+    # Unclosed leading brace in prose before valid JSON object
+    unclosed_prefix = f"Prefix {{unclosed {tricky_json}"
+    assert json.loads(formatter._extract_json_object(unclosed_prefix))["detected_speakers"] == {"1": 'Аня "lead" } {'}
+
+    # Pathological ReDoS / quadratic inputs must return quickly without hanging
+    assert formatter._extract_json_object("```" + (" " * 5000) + "X").startswith("```")
+    assert formatter._find_balanced_json_objects("{" * 5000) == []
+
+    # 6. Action-items prompt for un-diarized YouTube (speakers_count=0) omits saved_speaker_names & false count
+    yt_prompts = []
+    monkeypatch.setattr(
+        httpx.Client,
+        "post",
+        lambda self, url, headers=None, json=None: (
+            yt_prompts.append(json["messages"][0]["content"]),
+            SimpleNamespace(
+                status_code=200,
+                text="",
+                json=lambda: {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": '{"detected_speakers": {}, "key_moments": ["Point"], "decisions": [], "action_items": []}'
+                            },
+                        }
+                    ]
+                },
+            ),
+        )[1],
+    )
+    await formatter.extract_meeting_action_items(
+        "[00:00] YouTube interview subtitle text.",
+        language="en",
+        speakers_count=0,
+        models=["m1:free"],
+    )
+    assert "<saved_speaker_names_" not in yt_prompts[0]
+    assert "Speakers count: 1" not in yt_prompts[0]
+    assert 'Always set "detected_speakers" to {}' in yt_prompts[0]
 
 
 # ─── Integration tests: _process_media pre-publish auto-detection ───

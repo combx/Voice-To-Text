@@ -755,7 +755,7 @@ async def test_summarize_and_translate_youtube_openrouter_contracts(monkeypatch)
     )
     assert short_res.error == ""
     assert short_sent[0]["max_tokens"] == 2048
-    assert "2-4 sentence summary" in short_sent[0]["messages"][0]["content"]
+    assert "1-4 sentence summary" in short_sent[0]["messages"][0]["content"]
 
     # All models failing -> clean error FormattedResult
     monkeypatch.setattr(
@@ -772,6 +772,46 @@ async def test_summarize_and_translate_youtube_openrouter_contracts(monkeypatch)
     assert fail_res.model_used == "none"
     assert "Все модели недоступны" in fail_res.error
 
+    # Degenerate 1-char summary output is rejected and falls back; oversized input is bounded
+    cap_prompts = []
+    cap_responses = [
+        (200, "", {"choices": [{"finish_reason": "stop", "message": {"content": "."}}]}),
+        (
+            200,
+            "",
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "<think>Drafting</think>\n• Основная мысль видео и выводы."
+                        },
+                    }
+                ]
+            },
+        ),
+    ]
+    monkeypatch.setattr(formatter, "MAX_YOUTUBE_LLM_CHARS", 500)
+    monkeypatch.setattr(
+        httpx.Client,
+        "post",
+        lambda self, url, headers=None, json=None: (
+            cap_prompts.append(json["messages"][0]["content"]),
+            (lambda s, t, p: SimpleNamespace(status_code=s, text=t, json=lambda: p))(
+                *cap_responses.pop(0)
+            ),
+        )[1],
+    )
+    giant_subs = "[00:00] Начало видео. " + ("Очень длинный блок субтитров. " * 40) + " [59:00] Финал видео."
+    bounded_res = await formatter.summarize_youtube_subtitles(
+        giant_subs, title="Long Talk", language="ru", models=["m1:free", "m2:free"]
+    )
+    assert bounded_res.error == ""
+    assert bounded_res.model_used == "m2:free"
+    assert "<think>" not in bounded_res.formatted_text
+    assert "[...]" in cap_prompts[0]
+    assert "Начало видео." in cap_prompts[0] and "Финал видео." in cap_prompts[0]
+
     # Empty OPENROUTER_API_KEY returns error immediately without HTTP call
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
     no_key_sum = await formatter.summarize_youtube_subtitles("[00:00] Text", models=["m1:free"])
@@ -780,16 +820,31 @@ async def test_summarize_and_translate_youtube_openrouter_contracts(monkeypatch)
     assert no_key_tr.error == "API key not configured"
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
 
-    # translate_youtube_text enforces >= 40% length guard and uses <text_...> XML delimiters
+    # translate_youtube_text enforces >= 40% length guard, rejects finish_reason=length, and uses <text_...> XML delimiters
     t_sent = []
     t_responses = [
-        (200, "", {"choices": [{"message": {"content": "Too short"}}]}),
         (
             200,
             "",
             {
                 "choices": [
                     {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": "• Подробный перевод первого пункта, оборванный на середине"
+                        },
+                    }
+                ]
+            },
+        ),
+        (200, "", {"choices": [{"finish_reason": "stop", "message": {"content": "Too short"}}]}),
+        (
+            200,
+            "",
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
                         "message": {
                             "content": "• Подробный перевод первого пункта\n• Подробный перевод второго пункта"
                         }
@@ -808,11 +863,11 @@ async def test_summarize_and_translate_youtube_openrouter_contracts(monkeypatch)
     tr_res = await formatter.translate_youtube_text(
         "• Detailed first point of the meeting summary\n• Detailed second point of the summary",
         mode="free",
-        models=["m1:free", "m2:free"],
+        models=["m1:free", "m2:free", "m3:free"],
     )
     assert tr_res.error == ""
-    assert tr_res.model_used == "m2:free"
-    assert len(t_sent) == 2
+    assert tr_res.model_used == "m3:free"
+    assert len(t_sent) == 3
     assert "<text_" in t_sent[0]["messages"][0]["content"]
 
     # asyncio.TimeoutError on summarize and translate returns clean Russian timeout error

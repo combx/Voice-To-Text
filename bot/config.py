@@ -20,11 +20,11 @@ class AssemblyAIConfig:
     api_key: str
 
 
-# Default fallback chain of free models
+# Default fallback chain of non-thinking free models
 DEFAULT_MODELS = [
     "google/gemma-3-27b-it:free",
-    "qwen/qwen3-32b:free",
     "mistralai/mistral-small-3.1-24b-instruct:free",
+    "meta-llama/llama-4-scout:free",
     "google/gemma-3-12b-it:free",
 ]
 
