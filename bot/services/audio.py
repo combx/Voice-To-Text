@@ -6,6 +6,7 @@ import logging
 import os
 import tempfile
 import uuid
+import wave
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,7 @@ async def extract_audio(
     output_path: str = None,
     *,
     timeout_seconds: float = FFMPEG_TIMEOUT_SECONDS,
+    max_duration_seconds: int | None = None,
 ) -> str:
     """Extract audio from media file and convert to WAV 16kHz mono.
 
@@ -64,6 +66,8 @@ async def extract_audio(
         output_path: Optional path for output WAV file.
                      If not provided, generates a unique temp path.
         timeout_seconds: Maximum wall-clock seconds for FFmpeg conversion.
+        max_duration_seconds: Optional duration cap (ffmpeg stops at cap + 1s so
+                              oversized files can be detected without unbounded decoding).
 
     Returns:
         Path to the extracted WAV file.
@@ -81,13 +85,15 @@ async def extract_audio(
         "-loglevel", "error",  # suppress warning spam
         "-protocol_whitelist", "file",
         "-i", input_path,
+        "-map_metadata", "-1",   # strip input tags so WAV header stays minimal
         "-vn",                   # no video
         "-acodec", "pcm_s16le",  # 16-bit PCM
         "-ar", "16000",          # 16kHz sample rate (optimal for STT)
         "-ac", "1",              # mono
-        "-y",                    # overwrite output
-        output_path,
     ]
+    if max_duration_seconds is not None and max_duration_seconds > 0:
+        cmd.extend(["-t", str(int(max_duration_seconds) + 1)])
+    cmd.extend(["-y", output_path])
 
     logger.info("Extracting audio: %s -> %s", input_path, output_path)
 
@@ -178,6 +184,34 @@ def format_duration(seconds: float) -> str:
     if hours > 0:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
+
+
+def get_wav_duration(wav_path: str) -> float:
+    """Compute exact duration (seconds) from parsed WAV fmt/data chunks via stdlib wave."""
+    try:
+        with wave.open(wav_path, "rb") as wav_file:
+            rate = wav_file.getframerate()
+            frames = wav_file.getnframes()
+            if rate <= 0 or frames <= 0:
+                return 0.0
+            return frames / float(rate)
+    except (OSError, wave.Error, EOFError):
+        return 0.0
+
+
+def cleanup_temp_dir(temp_dir: Path = TEMP_DIR) -> int:
+    """Remove leftover temporary files from temp_dir (used on startup)."""
+    removed = 0
+    if not temp_dir.exists():
+        return 0
+    for entry in temp_dir.iterdir():
+        try:
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink()
+                removed += 1
+        except OSError as e:
+            logger.warning("Failed to remove stale temp file %s: %s", entry, e)
+    return removed
 
 
 def cleanup_temp_file(file_path: str) -> None:

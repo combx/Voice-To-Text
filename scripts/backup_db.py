@@ -99,7 +99,10 @@ def backup_sqlite(
     tmp_path = backup_dir / f".{target.name}.tmp"
 
     try:
-        src = sqlite3.connect(_readonly_uri(db_path), uri=True, timeout=30.0)
+        # Avoid ?mode=ro on WAL databases because SQLite needs to create -shm if the bot is stopped;
+        # enforce read-only access via PRAGMA query_only instead.
+        src = sqlite3.connect(db_path, timeout=30.0)
+        src.execute("PRAGMA query_only = ON")
         dst = sqlite3.connect(tmp_path)
         try:
             src.backup(dst)

@@ -134,6 +134,7 @@ async def test_db(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def reset_formatter_env(monkeypatch):
     monkeypatch.setattr(formatter, "_cached_free_models", [])
+    monkeypatch.setattr(formatter, "_cached_free_models_expires_at", None)
     monkeypatch.setenv("BOT_TOKEN", "123456:TESTTOKEN")
     monkeypatch.setenv("ADMIN_ID", "999")
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", "aai")

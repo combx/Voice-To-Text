@@ -12,10 +12,18 @@ from aiogram.types import FSInputFile, Message
 
 from bot.config import load_config
 from bot.database.db import get_db
-from bot.handlers.media import build_transcription_keyboard, clear_active_naming_state
+from bot.handlers.media import (
+    build_transcription_keyboard,
+    clear_active_naming_state,
+    send_chunked_messages,
+)
 from bot.services.audio import TEMP_DIR, cleanup_temp_file, format_duration
 from bot.services.auth import is_user_authorized
-from bot.services.formatter import get_openrouter_balance, summarize_youtube_subtitles
+from bot.services.formatter import (
+    format_openrouter_balance,
+    get_openrouter_balance,
+    summarize_youtube_subtitles,
+)
 from bot.services.transcriber import LOCALIZATIONS, _get_language_name, split_message
 from bot.services.youtube import (
     YouTubeDurationExceededError,
@@ -114,10 +122,10 @@ async def handle_youtube_link(
         )
         return
     except YouTubeDurationExceededError as e:
-        max_hours = config.app.max_audio_duration / 3600
+        max_dur = format_duration(config.app.max_audio_duration)
         await message.answer(
             f"❌ Видео слишком длинное ({format_duration(e.duration_seconds)}).\n"
-            f"Максимум: {max_hours:.0f} ч."
+            f"Максимум: {max_dur}"
         )
         return
     except YouTubeNoSubtitlesError:
@@ -140,116 +148,125 @@ async def handle_youtube_link(
         )
         return
 
-    db = get_db()
-    transcription_id = await db.add_transcription(
-        user_id=message.from_user.id,
-        file_name=yt.title,
-        file_type="youtube",
-        duration_seconds=yt.duration_seconds,
-    )
-    await db.complete_transcription(
-        transcription_id,
-        language=yt.language,
-        speakers_count=0,
-    )
-    await db.save_raw_text(transcription_id, yt.text)
-
-    user = await db.get_user(message.from_user.id)
-    llm_mode = user.get("llm_mode", "paid") if user else "paid"
-
-    or_balance = {"remaining": 0.0}
-    if config.openrouter.api_key:
-        or_balance = await get_openrouter_balance(config.openrouter.api_key)
-
-    is_long = len(yt.text) > LONG_SUBTITLES_THRESHOLD
-    duration_str = format_duration(yt.duration_seconds)
-    safe_title = html.escape(yt.title, quote=False)
-
-    await message.answer(
-        f"✨ Обрабатываю субтитры...\n"
-        f"🎬 {safe_title}\n"
-        f"⏱ Длительность: {duration_str}\n"
-        f"🤖 Баланс (Текст): ${or_balance['remaining']:.2f}"
-    )
-
-    heartbeat_active = True
-    heartbeat_counter = [0]
-
-    async def _heartbeat() -> None:
-        while heartbeat_active:
-            await asyncio.sleep(30)
-            if not heartbeat_active:
-                break
-            heartbeat_counter[0] += 1
-            elapsed = heartbeat_counter[0] * 30
-            try:
-                await message.answer(f"⏳ Обрабатываю субтитры... ({elapsed}с)\n🎬 {safe_title}")
-            except Exception:
-                pass
-
-    heartbeat_task = asyncio.create_task(_heartbeat())
     try:
-        llm_result = await summarize_youtube_subtitles(
-            yt.text,
-            title=yt.title,
-            language=yt.language,
-            detailed_only=is_long,
-            mode=llm_mode,
+        db = get_db()
+        transcription_id = await db.add_transcription(
+            user_id=message.from_user.id,
+            file_name=yt.title,
+            file_type="youtube",
+            duration_seconds=yt.duration_seconds,
         )
-    finally:
-        heartbeat_active = False
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
-
-    if not llm_result.error and llm_result.formatted_text:
-        header = _build_youtube_header(
-            yt.title, duration_str, yt.language, llm_model=llm_result.model_used
-        )
-        if is_long:
-            await db.save_formatted_text(transcription_id, llm_result.formatted_text)
-            chat_plain = header + llm_result.formatted_text
-        else:
-            summary_title = (
-                LOCALIZATIONS["ru"]["summary_title"]
-                if yt.language == "ru"
-                else LOCALIZATIONS["en"]["summary_title"]
-            )
-            formatted_body = f"{summary_title}:\n{llm_result.formatted_text}\n\n{yt.text}"
-            await db.save_formatted_text(transcription_id, formatted_body)
-            chat_plain = header + formatted_body
-
-        keyboard = build_transcription_keyboard(
+        await db.complete_transcription(
             transcription_id,
-            yt.language,
+            language=yt.language,
             speakers_count=0,
-            include_translate=True,
         )
-    else:
-        # Degradation: formatted_text stays NULL; hide translate button for long non-RU videos
-        header = _build_youtube_header(yt.title, duration_str, yt.language)
-        err_note = f"⚠️ Не удалось создать саммари: {llm_result.error or 'ошибка ИИ'}"
-        if is_long:
-            chat_plain = header + err_note
-            keyboard = build_transcription_keyboard(
-                transcription_id,
-                yt.language,
-                speakers_count=0,
-                include_translate=False,
+        await db.save_raw_text(transcription_id, yt.text)
+
+        user = await db.get_user(message.from_user.id)
+        llm_mode = user.get("llm_mode", "paid") if user else "paid"
+
+        or_balance = {"remaining": 0.0, "available": False}
+        if config.openrouter.api_key:
+            or_balance = await get_openrouter_balance(config.openrouter.api_key)
+
+        is_long = len(yt.text) > LONG_SUBTITLES_THRESHOLD
+        duration_str = format_duration(yt.duration_seconds)
+        safe_title = html.escape(yt.title, quote=False)
+
+        await message.answer(
+            f"✨ Обрабатываю субтитры...\n"
+            f"🎬 {safe_title}\n"
+            f"⏱ Длительность: {duration_str}\n"
+            f"🤖 Баланс (Текст): {format_openrouter_balance(or_balance)}"
+        )
+
+        heartbeat_active = True
+        heartbeat_counter = [0]
+
+        async def _heartbeat() -> None:
+            while heartbeat_active:
+                await asyncio.sleep(30)
+                if not heartbeat_active:
+                    break
+                heartbeat_counter[0] += 1
+                elapsed = heartbeat_counter[0] * 30
+                try:
+                    await message.answer(f"⏳ Обрабатываю субтитры... ({elapsed}с)\n🎬 {safe_title}")
+                except Exception:
+                    pass
+
+        heartbeat_task = asyncio.create_task(_heartbeat())
+        try:
+            llm_result = await summarize_youtube_subtitles(
+                yt.text,
+                title=yt.title,
+                language=yt.language,
+                detailed_only=is_long,
+                mode=llm_mode,
             )
-        else:
-            chat_plain = header + f"{err_note}\n\n{yt.text}"
+        finally:
+            heartbeat_active = False
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
+
+        if not llm_result.error and llm_result.formatted_text:
+            header = _build_youtube_header(
+                yt.title, duration_str, yt.language, llm_model=llm_result.model_used
+            )
+            if is_long:
+                await db.save_formatted_text(transcription_id, llm_result.formatted_text)
+                chat_plain = header + llm_result.formatted_text
+            else:
+                summary_title = (
+                    LOCALIZATIONS["ru"]["summary_title"]
+                    if yt.language == "ru"
+                    else LOCALIZATIONS["en"]["summary_title"]
+                )
+                formatted_body = f"{summary_title}:\n{llm_result.formatted_text}\n\n{yt.text}"
+                await db.save_formatted_text(transcription_id, formatted_body)
+                chat_plain = header + formatted_body
+
             keyboard = build_transcription_keyboard(
                 transcription_id,
                 yt.language,
                 speakers_count=0,
                 include_translate=True,
             )
+        else:
+            # Degradation: formatted_text stays NULL; hide translate button for long non-RU videos
+            header = _build_youtube_header(yt.title, duration_str, yt.language)
+            err_note = f"⚠️ Не удалось создать саммари: {llm_result.error or 'ошибка ИИ'}"
+            if is_long:
+                chat_plain = header + err_note
+                keyboard = build_transcription_keyboard(
+                    transcription_id,
+                    yt.language,
+                    speakers_count=0,
+                    include_translate=False,
+                )
+            else:
+                chat_plain = header + f"{err_note}\n\n{yt.text}"
+                keyboard = build_transcription_keyboard(
+                    transcription_id,
+                    yt.language,
+                    speakers_count=0,
+                    include_translate=True,
+                )
 
-    parts = split_message(html.escape(chat_plain, quote=False), max_len=4096)
-    for i, part in enumerate(parts):
-        reply_markup = keyboard if i == len(parts) - 1 else None
-        await message.answer(part, reply_markup=reply_markup)
+        parts = split_message(html.escape(chat_plain, quote=False), max_len=4096)
+        await send_chunked_messages(
+            message.answer,
+            parts,
+            final_reply_markup=keyboard,
+        )
 
-    if is_long:
-        await _send_subtitles_txt(message, transcription_id, yt.title, yt.text)
+        if is_long:
+            await _send_subtitles_txt(message, transcription_id, yt.title, yt.text)
+    except Exception:
+        logger.exception("Failed to process/deliver YouTube subtitles for %s", parsed.video_id)
+        with contextlib.suppress(Exception):
+            await message.answer(
+                "❌ Произошла ошибка при обработке или отправке субтитров. Попробуйте ещё раз."
+            )

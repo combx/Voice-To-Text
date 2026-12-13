@@ -143,10 +143,24 @@ async def on_request_access(callback: CallbackQuery, **kwargs) -> None:
     )
 
     await callback.answer()
-    await callback.message.edit_text(
-        "✅ Запрос на доступ отправлен!\n"
-        "Ожидайте одобрения администратором."
-    )
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(
+                "✅ Запрос на доступ отправлен!\n"
+                "Ожидайте одобрения администратором."
+            )
+        except Exception:
+            pass
+
+
+def _parse_callback_user_id(data: str | None) -> int | None:
+    if not data or "_" not in data:
+        return None
+    parts = data.split("_", 1)
+    try:
+        return int(parts[1])
+    except (ValueError, IndexError):
+        return None
 
 
 @router.callback_query(F.data.startswith("approve_"))
@@ -162,26 +176,32 @@ async def on_approve_user(callback: CallbackQuery, **kwargs) -> None:
         await callback.answer("Только админ может это делать.", show_alert=True)
         return
 
-    user_id = int(callback.data.split("_")[1])
+    user_id = _parse_callback_user_id(callback.data)
+    if user_id is None:
+        await callback.answer("❌ Некорректный ID пользователя.", show_alert=True)
+        return
+
     db = get_db()
     await db.update_user_status(user_id, "approved")
 
     await callback.answer("Пользователь одобрен!")
-    base_text = html.escape(getattr(callback.message, "text", None) or "", quote=False)
-    await callback.message.edit_text(
-        base_text + "\n\n✅ Доступ одобрен."
-    )
+    if getattr(callback.message, "edit_text", None) is not None and getattr(callback.message, "text", None) is not None:
+        try:
+            base_text = html.escape(callback.message.text, quote=False)
+            await callback.message.edit_text(base_text + "\n\n✅ Доступ одобрен.")
+        except Exception:
+            pass
 
-    # Notify user
+    # Notify user even if admin message was >48h old (InaccessibleMessage)
     try:
         await callback.bot.send_message(
             chat_id=user_id,
             text=(
                 "🎉 Ваш доступ одобрен!\n\n"
                 "Теперь вы можете отправлять мне аудио и видео файлы "
-                "для расшифровки в текст.\n\n"
+                "или ссылки на YouTube для расшифровки и саммари.\n\n"
                 "🎤 Поддерживаю: голосовые, видеосообщения, "
-                "MP3, WAV, OGG, MP4 и другие форматы."
+                "MP3, WAV, OGG, MP4, YouTube и другие форматы."
             ),
         )
     except Exception:
@@ -201,17 +221,23 @@ async def on_reject_user(callback: CallbackQuery, **kwargs) -> None:
         await callback.answer("Только админ может это делать.", show_alert=True)
         return
 
-    user_id = int(callback.data.split("_")[1])
+    user_id = _parse_callback_user_id(callback.data)
+    if user_id is None:
+        await callback.answer("❌ Некорректный ID пользователя.", show_alert=True)
+        return
+
     db = get_db()
     await db.update_user_status(user_id, "rejected")
 
     await callback.answer("Пользователь отклонён.")
-    base_text = html.escape(getattr(callback.message, "text", None) or "", quote=False)
-    await callback.message.edit_text(
-        base_text + "\n\n❌ Доступ отклонён."
-    )
+    if getattr(callback.message, "edit_text", None) is not None and getattr(callback.message, "text", None) is not None:
+        try:
+            base_text = html.escape(callback.message.text, quote=False)
+            await callback.message.edit_text(base_text + "\n\n❌ Доступ отклонён.")
+        except Exception:
+            pass
 
-    # Notify user
+    # Notify user even if admin message was >48h old (InaccessibleMessage)
     try:
         await callback.bot.send_message(
             chat_id=user_id,
@@ -258,14 +284,13 @@ async def cmd_llmode(message: Message, state: FSMContext | None = None, **kwargs
                 llm_mode=new_mode
             )
         mode_str = "💸 Платный (быстрые нейросети)" if new_mode == "paid" else "🆓 Бесплатный (перебор моделей)"
-        await message.answer(f"✅ Режим форматирования изменён на:\n**{mode_str}**", parse_mode="Markdown")
+        await message.answer(f"✅ Режим форматирования изменён на:\n<b>{mode_str}</b>")
     else:
         current_mode = user.get("llm_mode", "paid") if user else "paid"
         mode_str = "💸 Платный" if current_mode == "paid" else "🆓 Бесплатный"
         await message.answer(
-            f"Текущий режим форматирования: **{mode_str}**\n\n"
+            f"Текущий режим форматирования: <b>{mode_str}</b>\n\n"
             "Используйте команду для переключения:\n"
-            "`/llmode paid` — быстрые качественные платные модели (GPT-4o-mini, Claude)\n"
-            "`/llmode free` — бесплатные модели (может занимать больше времени)",
-            parse_mode="Markdown"
+            "<code>/llmode paid</code> — быстрые качественные платные модели (GPT-4o-mini, Claude)\n"
+            "<code>/llmode free</code> — бесплатные модели (может занимать больше времени)"
         )

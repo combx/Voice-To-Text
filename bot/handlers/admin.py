@@ -7,7 +7,7 @@ from aiogram.filters import Command, BaseFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 from bot.config import load_config
-from bot.handlers.media import clear_active_naming_state
+from bot.handlers.media import clear_active_naming_state, send_chunked_messages
 from bot.services.transcriber import split_message
 
 class IsAdminFilter(BaseFilter):
@@ -57,8 +57,11 @@ async def cmd_users(message: Message, state: FSMContext | None = None) -> None:
             f"Статус: {safe_status}"
         )
 
-    for chunk in split_message("\n".join(lines), max_len=4096):
-        await message.answer(chunk, parse_mode="HTML")
+    chunks = split_message("\n".join(lines), max_len=4096)
+    await send_chunked_messages(
+        lambda text, reply_markup=None: message.answer(text, parse_mode="HTML"),
+        chunks,
+    )
 
 
 @router.message(Command("approve"))
@@ -145,9 +148,9 @@ async def cmd_stats(message: Message, state: FSMContext | None = None, **kwargs)
     
     or_balance_text = "Не настроен"
     if config.openrouter.api_key:
-        from bot.services.formatter import get_openrouter_balance
+        from bot.services.formatter import format_openrouter_balance, get_openrouter_balance
         or_bal = await get_openrouter_balance(config.openrouter.api_key)
-        or_balance_text = f"${or_bal['remaining']:.2f}"
+        or_balance_text = format_openrouter_balance(or_bal)
 
     await message.answer(
         "📊 <b>Статистика бота:</b>\n\n"

@@ -65,6 +65,7 @@ class TranscriptionResult:
     language: str = ""
     speakers_count: int = 0
     confidence: float = 0.0
+    audio_duration: float = 0.0
     error: str = ""
 
 
@@ -88,22 +89,21 @@ _UPLOAD_CHUNK_SIZE = 256 * 1024  # 256 KiB streaming chunks
 _RETRIABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
-def _iter_file_chunks(file_path: str, chunk_size: int | None = None):
-    """Yield binary chunks from file_path without buffering the entire file in RAM."""
+async def _aiter_file_chunks(file_path: str, chunk_size: int | None = None):
+    """Yield binary chunks asynchronously without buffering the entire WAV in RAM."""
     size = chunk_size if chunk_size is not None else _UPLOAD_CHUNK_SIZE
     with open(file_path, "rb") as f:
         while True:
-            chunk = f.read(size)
+            chunk = await asyncio.to_thread(f.read, size)
             if not chunk:
                 break
             yield chunk
 
 
-def _sync_upload_file(api_key: str, wav_path: str) -> str:
-    """Upload audio file to AssemblyAI via chunked streaming (synchronous, run in thread).
+async def _async_upload_file(api_key: str, wav_path: str) -> str:
+    """Upload audio file to AssemblyAI via async chunked streaming (cancel-safe).
 
-    Uses httpx with generous write/read timeouts and retries transient network/429/5xx errors.
-    Returns the upload URL.
+    Retries transient network/429/5xx errors with bounded backoff.
     """
     import os
 
@@ -117,41 +117,41 @@ def _sync_upload_file(api_key: str, wav_path: str) -> str:
     }
 
     timeout = httpx.Timeout(timeout=300.0, connect=30.0, read=300.0, write=300.0)
-
     t0 = time.monotonic()
     max_retries = 3
     resp = None
-    for attempt in range(max_retries):
-        try:
-            with httpx.Client(timeout=timeout, http2=True) as client:
-                resp = client.post(
+
+    async with httpx.AsyncClient(timeout=timeout, http2=True) as client:
+        for attempt in range(max_retries):
+            try:
+                resp = await client.post(
                     f"{ASSEMBLYAI_BASE}/upload",
                     headers=headers,
-                    content=_iter_file_chunks(wav_path),
+                    content=_aiter_file_chunks(wav_path),
                 )
-        except httpx.RequestError as e:
-            if attempt == max_retries - 1:
-                raise RuntimeError(
-                    f"Сетевая ошибка при загрузке аудио в AssemblyAI после {max_retries} попыток: {e}"
-                ) from e
-            delay = 2 * (attempt + 1)
-            logger.warning("Upload attempt %d failed: %s. Retrying in %ds...", attempt + 1, e, delay)
-            time.sleep(delay)
-            continue
+            except httpx.RequestError as e:
+                if attempt == max_retries - 1:
+                    raise RuntimeError(
+                        f"Сетевая ошибка при загрузке аудио в AssemblyAI после {max_retries} попыток: {e}"
+                    ) from e
+                delay = 2 * (attempt + 1)
+                logger.warning("Upload attempt %d failed: %s. Retrying in %ds...", attempt + 1, e, delay)
+                await asyncio.sleep(delay)
+                continue
 
-        if resp.status_code == 200:
-            break
-        if resp.status_code in _RETRIABLE_HTTP_STATUSES and attempt < max_retries - 1:
-            delay = 2 * (attempt + 1)
-            logger.warning(
-                "Upload attempt %d returned HTTP %d. Retrying in %ds...",
-                attempt + 1,
-                resp.status_code,
-                delay,
-            )
-            time.sleep(delay)
-            continue
-        raise RuntimeError(f"AssemblyAI upload failed ({resp.status_code}): {resp.text[:200]}")
+            if resp.status_code == 200:
+                break
+            if resp.status_code in _RETRIABLE_HTTP_STATUSES and attempt < max_retries - 1:
+                delay = 2 * (attempt + 1)
+                logger.warning(
+                    "Upload attempt %d returned HTTP %d. Retrying in %ds...",
+                    attempt + 1,
+                    resp.status_code,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            raise RuntimeError(f"AssemblyAI upload failed ({resp.status_code}): {resp.text[:200]}")
 
     elapsed = time.monotonic() - t0
     if resp is None or resp.status_code != 200:
@@ -166,8 +166,8 @@ def _sync_upload_file(api_key: str, wav_path: str) -> str:
     return upload_url
 
 
-def _sync_create_transcript(api_key: str, audio_url: str) -> str:
-    """Submit transcription request with bounded retries (synchronous). Returns transcript ID."""
+async def _async_create_transcript(api_key: str, audio_url: str) -> str:
+    """Submit transcription request asynchronously with bounded retries. Returns transcript ID."""
     headers = {
         "authorization": api_key,
         "content-type": "application/json",
@@ -182,42 +182,43 @@ def _sync_create_transcript(api_key: str, audio_url: str) -> str:
     timeout = httpx.Timeout(timeout=30.0)
     max_retries = 3
     resp = None
-    for attempt in range(max_retries):
-        try:
-            with httpx.Client(timeout=timeout, http2=True) as client:
-                resp = client.post(
+
+    async with httpx.AsyncClient(timeout=timeout, http2=True) as client:
+        for attempt in range(max_retries):
+            try:
+                resp = await client.post(
                     f"{ASSEMBLYAI_BASE}/transcript",
                     headers=headers,
                     json=payload,
                 )
-        except httpx.RequestError as e:
-            if attempt == max_retries - 1:
-                raise RuntimeError(f"AssemblyAI transcript request network error: {e}") from e
-            delay = 2 * (attempt + 1)
-            logger.warning(
-                "Create transcript attempt %d failed: %s. Retrying in %ds...",
-                attempt + 1,
-                e,
-                delay,
-            )
-            time.sleep(delay)
-            continue
+            except httpx.RequestError as e:
+                if attempt == max_retries - 1:
+                    raise RuntimeError(f"AssemblyAI transcript request network error: {e}") from e
+                delay = 2 * (attempt + 1)
+                logger.warning(
+                    "Create transcript attempt %d failed: %s. Retrying in %ds...",
+                    attempt + 1,
+                    e,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
 
-        if resp.status_code == 200:
-            break
-        if resp.status_code in _RETRIABLE_HTTP_STATUSES and attempt < max_retries - 1:
-            delay = 2 * (attempt + 1)
-            logger.warning(
-                "Create transcript attempt %d returned HTTP %d. Retrying in %ds...",
-                attempt + 1,
-                resp.status_code,
-                delay,
+            if resp.status_code == 200:
+                break
+            if resp.status_code in _RETRIABLE_HTTP_STATUSES and attempt < max_retries - 1:
+                delay = 2 * (attempt + 1)
+                logger.warning(
+                    "Create transcript attempt %d returned HTTP %d. Retrying in %ds...",
+                    attempt + 1,
+                    resp.status_code,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            raise RuntimeError(
+                f"AssemblyAI transcript request failed ({resp.status_code}): {resp.text[:200]}"
             )
-            time.sleep(delay)
-            continue
-        raise RuntimeError(
-            f"AssemblyAI transcript request failed ({resp.status_code}): {resp.text[:200]}"
-        )
 
     if resp is None or resp.status_code != 200:
         raise RuntimeError("AssemblyAI transcript request failed")
@@ -231,26 +232,21 @@ def _sync_create_transcript(api_key: str, audio_url: str) -> str:
     return transcript_id
 
 
-def _sync_poll_transcript(
+async def _async_poll_transcript(
     api_key: str,
     transcript_id: str,
     max_wait_seconds: int = 1800,
     max_consecutive_errors: int = 5,
+    poll_interval_seconds: float = 3.0,
 ) -> dict:
-    """Poll until transcription is complete (synchronous) with connection reuse and retries.
-
-    Args:
-        max_wait_seconds: Maximum total wait time. Raises RuntimeError if exceeded.
-                          Default is 1800 seconds (30 minutes).
-        max_consecutive_errors: Max consecutive transient HTTP/network/parse errors before aborting.
-    """
+    """Cancel-safe async polling using one shared httpx.AsyncClient and await asyncio.sleep."""
     headers = {"authorization": api_key}
     url = f"{ASSEMBLYAI_BASE}/transcript/{transcript_id}"
     timeout = httpx.Timeout(timeout=30.0)
     start_time = time.monotonic()
     consecutive_errors = 0
 
-    with httpx.Client(timeout=timeout, http2=True) as client:
+    async with httpx.AsyncClient(timeout=timeout, http2=True) as client:
         while True:
             elapsed = time.monotonic() - start_time
             if elapsed > max_wait_seconds:
@@ -260,7 +256,7 @@ def _sync_poll_transcript(
                 )
 
             try:
-                resp = client.get(url, headers=headers)
+                resp = await client.get(url, headers=headers)
             except httpx.RequestError as e:
                 consecutive_errors += 1
                 if consecutive_errors >= max_consecutive_errors:
@@ -276,7 +272,7 @@ def _sync_poll_transcript(
                     e,
                     delay,
                 )
-                time.sleep(delay)
+                await asyncio.sleep(delay)
                 continue
 
             if resp.status_code != 200:
@@ -295,7 +291,7 @@ def _sync_poll_transcript(
                         max_consecutive_errors,
                         delay,
                     )
-                    time.sleep(delay)
+                    await asyncio.sleep(delay)
                     continue
                 raise RuntimeError(
                     f"AssemblyAI poll failed ({resp.status_code}): {resp.text[:200]}"
@@ -319,7 +315,7 @@ def _sync_poll_transcript(
                     e,
                     delay,
                 )
-                time.sleep(delay)
+                await asyncio.sleep(delay)
                 continue
 
             consecutive_errors = 0
@@ -332,29 +328,25 @@ def _sync_poll_transcript(
                 raise RuntimeError(f"Ошибка распознавания: {error}")
 
             logger.debug("Transcript %s status: %s (%.0fs elapsed)", transcript_id, status, elapsed)
-            time.sleep(3)
+            await asyncio.sleep(poll_interval_seconds)
 
 
 async def transcribe_audio(wav_path: str) -> TranscriptionResult:
-    """Transcribe an audio file using AssemblyAI REST API.
-    
-    All HTTP calls use httpx (synchronous) run in a thread pool
-    to avoid blocking the event loop while being resilient to proxy issues.
-    """
+    """Transcribe an audio file using AssemblyAI REST API with cancel-safe httpx.AsyncClient."""
     config = load_config()
     api_key = config.assemblyai.api_key
 
     if not api_key:
         raise RuntimeError("ASSEMBLYAI_API_KEY не настроен")
 
-    # Step 1: Upload (run in thread to avoid blocking event loop)
-    upload_url = await asyncio.to_thread(_sync_upload_file, api_key, wav_path)
+    # Step 1: Upload (async chunked streaming)
+    upload_url = await _async_upload_file(api_key, wav_path)
 
     # Step 2: Create transcript
-    transcript_id = await asyncio.to_thread(_sync_create_transcript, api_key, upload_url)
+    transcript_id = await _async_create_transcript(api_key, upload_url)
 
-    # Step 3: Poll for result (blocking sleep inside, so run in thread)
-    data = await asyncio.to_thread(_sync_poll_transcript, api_key, transcript_id)
+    # Step 3: Poll for result (cancel-safe async loop with shared httpx.AsyncClient)
+    data = await _async_poll_transcript(api_key, transcript_id)
 
     # Step 4: Parse result (normalize nullable API fields for silent/non-speech audio)
     utterances = []
@@ -376,6 +368,7 @@ async def transcribe_audio(wav_path: str) -> TranscriptionResult:
         language=data.get("language_code") or "",
         speakers_count=len(speakers),
         confidence=float(data.get("confidence") or 0.0),
+        audio_duration=float(data.get("audio_duration") or 0.0),
     )
 
     return result

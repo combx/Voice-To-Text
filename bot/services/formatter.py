@@ -313,30 +313,42 @@ def _sync_call_openrouter(
     return result
 
 
-# Cache for discovered free models
+# Cache for discovered free models with TTL + lock to prevent cold-start stampedes
 _cached_free_models: list[str] | None = None
+_cached_free_models_expires_at: float | None = None
+_FREE_MODELS_SUCCESS_TTL = 6 * 3600.0
+_FREE_MODELS_RETRY_TTL = 300.0
+_free_models_lock = asyncio.Lock()
 
 FAST_PAID_MODELS = [
     "openai/gpt-4o-mini",
     "anthropic/claude-3-haiku",
 ]
 
+
+def format_openrouter_balance(balance: dict | None) -> str:
+    """Format OpenRouter balance dict for UI, showing 'недоступен' on fetch failure."""
+    if not balance or balance.get("available") is False:
+        return "недоступен"
+    return f"${balance.get('remaining', 0.0):.2f}"
+
+
 async def get_openrouter_balance(api_key: str) -> dict:
     """Fetch OpenRouter account balance via /v1/credits API.
-    
-    Returns a dict with 'total_credits', 'total_usage', 'remaining' in dollars.
+
+    Returns a dict with 'total_credits', 'total_usage', 'remaining' in dollars and 'available' flag.
     """
     if not api_key:
-        return {"total_credits": 0.0, "total_usage": 0.0, "remaining": 0.0}
-    
+        return {"total_credits": 0.0, "total_usage": 0.0, "remaining": 0.0, "available": False}
+
     headers = {"Authorization": f"Bearer {api_key}"}
     url = f"{OPENROUTER_BASE}/credits"
-    
+
     try:
         timeout = httpx.Timeout(10.0)
         async with httpx.AsyncClient(timeout=timeout, http2=True) as client:
             resp = await client.get(url, headers=headers)
-            
+
         if resp.status_code == 200:
             data = resp.json().get("data", {})
             total_credits = data.get("total_credits", 0.0)
@@ -346,11 +358,12 @@ async def get_openrouter_balance(api_key: str) -> dict:
                 "total_credits": total_credits,
                 "total_usage": total_usage,
                 "remaining": remaining,
+                "available": True,
             }
     except Exception as e:
         logger.warning("Could not fetch OpenRouter balance: %s", e)
-        
-    return {"total_credits": 0.0, "total_usage": 0.0, "remaining": 0.0}
+
+    return {"total_credits": 0.0, "total_usage": 0.0, "remaining": 0.0, "available": False}
 
 
 def _sync_discover_free_models() -> list[str]:
@@ -387,21 +400,38 @@ def _sync_discover_free_models() -> list[str]:
 
 
 async def _get_models(mode: str = "paid") -> list[str]:
-    """Get the list of models to try, based on user mode."""
-    global _cached_free_models
-    
+    """Get the list of models to try, based on user mode, with TTL-backed discovery cache."""
+    global _cached_free_models, _cached_free_models_expires_at
+
     config = load_config()
     configured_models = config.openrouter.models
-    
-    # Try to discover available models (once, cached)
-    if _cached_free_models is None:
-        discovered = await asyncio.to_thread(_sync_discover_free_models)
-        if discovered:
-            _cached_free_models = discovered
-            logger.info("Using %d discovered free models", len(discovered))
-        else:
-            _cached_free_models = []
-            logger.info("Using configured model list (discovery failed)")
+
+    now = time.monotonic()
+    needs_refresh = _cached_free_models is None or (
+        _cached_free_models_expires_at is not None and now >= _cached_free_models_expires_at
+    )
+    if needs_refresh:
+        async with _free_models_lock:
+            now = time.monotonic()
+            still_needs_refresh = _cached_free_models is None or (
+                _cached_free_models_expires_at is not None
+                and now >= _cached_free_models_expires_at
+            )
+            if still_needs_refresh:
+                discovered = await asyncio.to_thread(_sync_discover_free_models)
+                if discovered:
+                    _cached_free_models = discovered
+                    _cached_free_models_expires_at = time.monotonic() + _FREE_MODELS_SUCCESS_TTL
+                    logger.info("Using %d discovered free models", len(discovered))
+                else:
+                    if _cached_free_models is None:
+                        _cached_free_models = []
+                    _cached_free_models_expires_at = time.monotonic() + _FREE_MODELS_RETRY_TTL
+                    logger.info(
+                        "Free-model discovery failed (keeping %d cached models; retry in %ds)",
+                        len(_cached_free_models),
+                        int(_FREE_MODELS_RETRY_TTL),
+                    )
     
     # Merge: configured first (user preference), then discovered as fallback
     seen = set()

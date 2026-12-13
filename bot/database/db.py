@@ -1,11 +1,14 @@
 """SQLite database layer using aiosqlite."""
 
 import aiosqlite
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 from typing import Optional
 
 DB_PATH = Path(__file__).parent.parent.parent / "data" / "bot.db"
+SQLITE_BUSY_TIMEOUT_MS = 15000
+SQLITE_CONNECT_TIMEOUT_SECONDS = 15.0
 
 # Singleton instance
 _db_instance: Optional["Database"] = None
@@ -25,10 +28,23 @@ class Database:
     def __init__(self, db_path: Path = DB_PATH):
         self.db_path = db_path
 
+    @asynccontextmanager
+    async def _connect(self, *, isolation_level: str | None = "DEFERRED"):
+        """Open an aiosqlite connection with busy_timeout and foreign_keys enabled."""
+        kwargs: dict = {"timeout": SQLITE_CONNECT_TIMEOUT_SECONDS}
+        if isolation_level is None:
+            kwargs["isolation_level"] = None
+        async with aiosqlite.connect(self.db_path, **kwargs) as db:
+            await db.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+            await db.execute("PRAGMA foreign_keys = ON")
+            await db.execute("PRAGMA synchronous = NORMAL")
+            yield db
+
     async def init(self) -> None:
-        """Initialize database — create tables if not exist."""
+        """Initialize database — enable WAL mode and create/migrate tables."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
+            await db.execute("PRAGMA journal_mode = WAL")
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS users (
                     user_id INTEGER PRIMARY KEY,
@@ -68,9 +84,10 @@ class Database:
             ):
                 try:
                     await db.execute(alter_sql)
-                except aiosqlite.OperationalError:
-                    pass
-            
+                except aiosqlite.OperationalError as e:
+                    if "duplicate column name" not in str(e).lower():
+                        raise
+
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_transcriptions_status "
                 "ON transcriptions (status)"
@@ -86,7 +103,7 @@ class Database:
         llm_mode: str = "paid",
     ) -> None:
         """Add a new user to the database."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "INSERT OR IGNORE INTO users (user_id, username, full_name, status, llm_mode) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -96,7 +113,7 @@ class Database:
 
     async def get_user(self, user_id: int) -> Optional[dict]:
         """Get user by Telegram ID."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT * FROM users WHERE user_id = ?", (user_id,)
@@ -106,7 +123,7 @@ class Database:
 
     async def get_all_users(self) -> list[dict]:
         """Get all users."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT * FROM users ORDER BY created_at DESC"
@@ -116,7 +133,7 @@ class Database:
 
     async def update_user_status(self, user_id: int, status: str) -> None:
         """Update user authorization status."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "UPDATE users SET status = ? WHERE user_id = ?",
                 (status, user_id),
@@ -125,7 +142,7 @@ class Database:
 
     async def update_user_llm_mode(self, user_id: int, mode: str) -> None:
         """Update user LLM mode (paid or free)."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "UPDATE users SET llm_mode = ? WHERE user_id = ?",
                 (mode, user_id),
@@ -140,7 +157,7 @@ class Database:
         duration_seconds: float = 0,
     ) -> int:
         """Record a new transcription task. Returns the transcription ID."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "INSERT INTO transcriptions (user_id, file_name, file_type, duration_seconds, status) "
                 "VALUES (?, ?, ?, ?, 'processing')",
@@ -149,26 +166,89 @@ class Database:
             await db.commit()
             return cursor.lastrowid
 
+    async def reserve_audio_transcription(
+        self,
+        user_id: int,
+        file_name: str,
+        file_type: str,
+        duration_seconds: float,
+        *,
+        initial_balance: float = 50.0,
+        rate_per_hour: float = 0.17,
+    ) -> tuple[Optional[int], dict]:
+        """Atomically check remaining AssemblyAI balance (including in-flight jobs) and insert a processing row.
+
+        Returns (transcription_id, balance_dict) when sufficient balance exists, or (None, balance_dict) otherwise.
+        """
+        est_cost = (max(0.0, duration_seconds) / 3600) * rate_per_hour
+        async with self._connect(isolation_level=None) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                async with db.execute(
+                    "SELECT COALESCE(SUM(duration_seconds), 0) FROM transcriptions "
+                    "WHERE status IN ('completed', 'processing') "
+                    "AND COALESCE(file_type, '') != 'youtube'"
+                ) as c:
+                    reserved_seconds = (await c.fetchone())[0]
+
+                hours_used = reserved_seconds / 3600
+                spent = hours_used * rate_per_hour
+                remaining_exact = max(0.0, initial_balance - spent)
+                hours_remaining = remaining_exact / rate_per_hour if rate_per_hour > 0 else 0.0
+                balance = {
+                    "initial_balance": initial_balance,
+                    "spent": round(spent, 2),
+                    "remaining": round(remaining_exact, 2),
+                    "hours_used": round(hours_used, 1),
+                    "hours_remaining": round(hours_remaining, 1),
+                }
+
+                if remaining_exact + 1e-9 < est_cost:
+                    await db.execute("COMMIT")
+                    return None, balance
+
+                cursor = await db.execute(
+                    "INSERT INTO transcriptions (user_id, file_name, file_type, duration_seconds, status) "
+                    "VALUES (?, ?, ?, ?, 'processing')",
+                    (user_id, file_name, file_type, duration_seconds),
+                )
+                transcription_id = cursor.lastrowid
+                await db.execute("COMMIT")
+                return transcription_id, balance
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
+
     async def complete_transcription(
         self,
         transcription_id: int,
         language: str = None,
         speakers_count: int = None,
+        duration_seconds: float | None = None,
     ) -> None:
-        """Mark transcription as completed."""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "UPDATE transcriptions SET status = 'completed', "
-                "language = ?, speakers_count = ?, "
-                "completed_at = CURRENT_TIMESTAMP "
-                "WHERE id = ?",
-                (language, speakers_count, transcription_id),
-            )
+        """Mark transcription as completed, optionally updating verified audio duration."""
+        async with self._connect() as db:
+            if duration_seconds is not None and duration_seconds > 0:
+                await db.execute(
+                    "UPDATE transcriptions SET status = 'completed', "
+                    "language = ?, speakers_count = ?, duration_seconds = ?, "
+                    "completed_at = CURRENT_TIMESTAMP "
+                    "WHERE id = ?",
+                    (language, speakers_count, duration_seconds, transcription_id),
+                )
+            else:
+                await db.execute(
+                    "UPDATE transcriptions SET status = 'completed', "
+                    "language = ?, speakers_count = ?, "
+                    "completed_at = CURRENT_TIMESTAMP "
+                    "WHERE id = ?",
+                    (language, speakers_count, transcription_id),
+                )
             await db.commit()
 
     async def fail_transcription(self, transcription_id: int) -> None:
         """Mark transcription as failed."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "UPDATE transcriptions SET status = 'failed', "
                 "completed_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -176,9 +256,20 @@ class Database:
             )
             await db.commit()
 
+    async def fail_stale_processing_transcriptions(self) -> int:
+        """Mark any leftover 'processing' rows from an interrupted run as 'failed' on startup."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE transcriptions SET status = 'failed', "
+                "completed_at = CURRENT_TIMESTAMP "
+                "WHERE status = 'processing'"
+            )
+            await db.commit()
+            return cursor.rowcount
+
     async def save_raw_text(self, transcription_id: int, text: str) -> None:
         """Save raw transcription text for later use (e.g., translation)."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "UPDATE transcriptions SET raw_text = ? WHERE id = ?",
                 (text, transcription_id),
@@ -187,7 +278,7 @@ class Database:
 
     async def get_raw_text(self, transcription_id: int) -> Optional[str]:
         """Get raw transcription text by ID."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             async with db.execute(
                 "SELECT raw_text FROM transcriptions WHERE id = ?", (transcription_id,)
             ) as cursor:
@@ -196,7 +287,7 @@ class Database:
 
     async def save_formatted_text(self, transcription_id: int, text: str) -> None:
         """Save canonical rendered transcript text (before speaker substitution)."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "UPDATE transcriptions SET formatted_text = ? WHERE id = ?",
                 (text, transcription_id),
@@ -264,7 +355,7 @@ class Database:
             names_payload = None
             sources_payload = None
 
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 "UPDATE transcriptions SET speaker_names = ?, speaker_names_sources = ? WHERE id = ?",
                 (names_payload, sources_payload, transcription_id),
@@ -281,7 +372,7 @@ class Database:
         Existing saved names (manual or ai) are never overwritten.
         Returns (current_names, current_sources, newly_added).
         """
-        async with aiosqlite.connect(self.db_path, isolation_level=None) as db:
+        async with self._connect(isolation_level=None) as db:
             db.row_factory = aiosqlite.Row
             await db.execute("BEGIN IMMEDIATE")
             try:
@@ -333,7 +424,7 @@ class Database:
         Preserves names for untouched speakers that may have been filled concurrently.
         """
         touched = {str(k) for k in touched_speakers}
-        async with aiosqlite.connect(self.db_path, isolation_level=None) as db:
+        async with self._connect(isolation_level=None) as db:
             db.row_factory = aiosqlite.Row
             await db.execute("BEGIN IMMEDIATE")
             try:
@@ -377,7 +468,7 @@ class Database:
 
     async def get_transcription(self, transcription_id: int) -> Optional[dict]:
         """Get transcription metadata, stored texts, and parsed speaker_names/sources dicts."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT * FROM transcriptions WHERE id = ?", (transcription_id,)
@@ -405,7 +496,7 @@ class Database:
             raise ValueError("retention_days must be at least 1")
 
         modifier = f"-{retention_days} days"
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "UPDATE transcriptions "
                 "SET raw_text = NULL, formatted_text = NULL, "
@@ -420,7 +511,7 @@ class Database:
 
     async def get_stats(self) -> dict:
         """Get bot usage statistics."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             # User counts
             async with db.execute("SELECT COUNT(*) FROM users") as c:
                 total_users = (await c.fetchone())[0]
@@ -487,7 +578,7 @@ class Database:
         Returns:
             Dict with balance info: spent, remaining, hours_used, hours_remaining.
         """
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             async with db.execute(
                 "SELECT COALESCE(SUM(duration_seconds), 0) FROM transcriptions "
                 "WHERE status = 'completed' AND COALESCE(file_type, '') != 'youtube'"

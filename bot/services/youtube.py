@@ -734,7 +734,9 @@ async def fetch_youtube_subtitles(
     duration: float | None = None
     if raw_duration is not None:
         try:
-            duration = float(raw_duration)
+            parsed_dur = float(raw_duration)
+            if parsed_dur > 0:
+                duration = parsed_dur
         except (TypeError, ValueError):
             duration = None
 

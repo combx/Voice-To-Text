@@ -30,8 +30,15 @@ async def is_user_authorized(message: Message, config=None) -> bool:
     if config is None:
         config = load_config()
 
-    # Admin is always authorized
+    # Admin is always authorized (ensure users row exists for FK integrity)
     if message.from_user.id == config.bot.admin_id:
+        db = get_db()
+        await db.add_user(
+            user_id=message.from_user.id,
+            username=getattr(message.from_user, "username", None),
+            full_name=getattr(message.from_user, "full_name", None) or "Admin",
+            status="approved",
+        )
         return True
 
     db = get_db()

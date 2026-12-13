@@ -10,6 +10,7 @@ import bot.services.formatter as formatter
 @pytest.fixture(autouse=True)
 def reset_formatter_env(monkeypatch):
     monkeypatch.setattr(formatter, "_cached_free_models", [])
+    monkeypatch.setattr(formatter, "_cached_free_models_expires_at", None)
     monkeypatch.setenv("BOT_TOKEN", "test-token")
     monkeypatch.setenv("ADMIN_ID", "1")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
@@ -226,11 +227,13 @@ async def test_get_openrouter_balance_computes_remaining_and_handles_failure(mon
 
     monkeypatch.setattr(httpx.AsyncClient, "get", fake_get_ok)
     bal = await formatter.get_openrouter_balance("or-test-key")
-    assert bal == {"total_credits": 10.0, "total_usage": 2.75, "remaining": 7.25}
+    assert bal == {"total_credits": 10.0, "total_usage": 2.75, "remaining": 7.25, "available": True}
+    assert formatter.format_openrouter_balance(bal) == "$7.25"
 
     async def fake_get_err(self, url, headers=None):
         raise httpx.ConnectError("network down")
 
     monkeypatch.setattr(httpx.AsyncClient, "get", fake_get_err)
     fallback = await formatter.get_openrouter_balance("or-test-key")
-    assert fallback == {"total_credits": 0.0, "total_usage": 0.0, "remaining": 0.0}
+    assert fallback == {"total_credits": 0.0, "total_usage": 0.0, "remaining": 0.0, "available": False}
+    assert formatter.format_openrouter_balance(fallback) == "недоступен"

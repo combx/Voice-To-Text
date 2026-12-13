@@ -121,6 +121,19 @@ async def main() -> None:
     await db.init()
     logger.info("Database initialized")
 
+    stale_jobs = await db.fail_stale_processing_transcriptions()
+    if stale_jobs:
+        logger.warning(
+            "Marked %d interrupted 'processing' transcription(s) as 'failed' on startup",
+            stale_jobs,
+        )
+
+    from bot.services.audio import cleanup_temp_dir
+
+    removed_tmp = cleanup_temp_dir()
+    if removed_tmp:
+        logger.info("Removed %d stale temp file(s) on startup", removed_tmp)
+
     cleared = await db.cleanup_old_raw_texts(RAW_TEXT_RETENTION_DAYS)
     if cleared:
         logger.info(
@@ -153,10 +166,10 @@ async def main() -> None:
 
     cleanup_task = asyncio.create_task(_periodic_raw_text_cleanup(db))
 
-    # Start polling
+    # Start polling (allow 20s to drain finishing handlers inside Docker's 30s stop_grace_period)
     logger.info("Bot starting...")
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, tasks_shutdown_timeout=20.0)
     finally:
         cleanup_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

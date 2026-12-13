@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 from aiogram import Router, F, Bot
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -25,6 +26,7 @@ from bot.services.auth import is_user_authorized, is_user_id_authorized
 from bot.services.audio import (
     extract_audio,
     get_audio_duration,
+    get_wav_duration,
     get_file_type,
     format_duration,
     is_supported_format,
@@ -38,6 +40,7 @@ from bot.services.formatter import (
     _get_models,
     detect_speaker_names,
     extract_meeting_action_items,
+    format_openrouter_balance,
     format_with_llm,
     get_action_items_empty_note,
     render_action_items,
@@ -60,8 +63,47 @@ logger = logging.getLogger(__name__)
 
 router = Router(name="media")
 
-# In-memory concurrency guard preventing duplicate action-items LLM runs per (user_id, transcription_id)
+# In-memory concurrency guards preventing duplicate LLM runs per (user_id, transcription_id)
 _active_action_items_requests: set[tuple[int, int]] = set()
+_active_translate_requests: set[tuple[int, int]] = set()
+
+# Pacing threshold/delay for multi-chunk Telegram replies to avoid HTTP 429 flood limits
+CHUNK_PACE_THRESHOLD = 3
+CHUNK_PACE_DELAY_SECONDS = 0.35
+
+
+async def send_chunked_messages(
+    send_fn,
+    parts: list[str],
+    *,
+    final_reply_markup=None,
+    pause_seconds: float = CHUNK_PACE_DELAY_SECONDS,
+    max_retries: int = 3,
+) -> None:
+    """Send multi-chunk Telegram messages with flood-limit pacing and TelegramRetryAfter retries."""
+    should_pace = len(parts) > CHUNK_PACE_THRESHOLD and pause_seconds > 0
+    for i, part in enumerate(parts):
+        reply_markup = final_reply_markup if i == len(parts) - 1 else None
+        for attempt in range(max_retries):
+            try:
+                if reply_markup is not None:
+                    await send_fn(part, reply_markup=reply_markup)
+                else:
+                    await send_fn(part)
+                break
+            except TelegramRetryAfter as e:
+                if attempt == max_retries - 1:
+                    raise
+                retry_delay = max(0.1, float(getattr(e, "retry_after", 1.0)))
+                logger.warning(
+                    "Telegram 429 on chunk %d/%d; sleeping %.1fs before retry",
+                    i + 1,
+                    len(parts),
+                    retry_delay,
+                )
+                await asyncio.sleep(retry_delay)
+        if should_pace and i < len(parts) - 1:
+            await asyncio.sleep(pause_seconds)
 
 # Maximum extra seconds to wait for pre-publish speaker-name detection after format_with_llm finishes
 DETECT_POST_FORMAT_TIMEOUT = 5.0
@@ -139,10 +181,26 @@ def build_transcription_keyboard(
 
     return builder.as_markup()
 
-async def _download_telegram_file(bot: Bot, file_id: str, suffix: str = ".ogg") -> tuple[str, float]:
+class FileTooLargeError(RuntimeError):
+    """Raised when a Telegram file exceeds the configured max_file_size cap."""
+
+
+async def _download_telegram_file(
+    bot: Bot,
+    file_id: str,
+    suffix: str = ".ogg",
+    *,
+    max_file_size: int | None = None,
+) -> tuple[str, float]:
     """Download a file from Telegram to a unique temp path, cleaning up on any failure."""
     logger.info("Getting file info for file_id %s", file_id)
     file_info = await bot.get_file(file_id, request_timeout=30)
+    reported_size = getattr(file_info, "file_size", None) or 0
+    if max_file_size is not None and reported_size > max_file_size:
+        raise FileTooLargeError(
+            f"Reported file size exceeds limit ({reported_size} > {max_file_size} bytes)"
+        )
+
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
     file_path = str(TEMP_DIR / f"dl_{uuid.uuid4().hex}{suffix}")
 
@@ -152,9 +210,16 @@ async def _download_telegram_file(bot: Bot, file_id: str, suffix: str = ".ogg") 
         actual = Path(file_path).stat().st_size
         if actual == 0:
             raise RuntimeError(f"Downloaded file is empty: {file_path}")
+        if max_file_size is not None and actual > max_file_size:
+            raise FileTooLargeError(
+                f"Downloaded file exceeds limit ({actual} > {max_file_size} bytes)"
+            )
 
         elapsed = time.monotonic() - t0
         logger.info("Download complete: %s (%d bytes, %.1fs)", file_path, actual, elapsed)
+    except FileTooLargeError:
+        cleanup_temp_file(file_path)
+        raise
     except BaseException as e:
         cleanup_temp_file(file_path)
         from bot.main import redact_bot_tokens
@@ -185,13 +250,15 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
     config = kwargs.get("config") or load_config()
     db = get_db()
     wav_path = None
+    transcription_id: int | None = None
+    stt_completed = False
 
     try:
-        # Status: Checking duration
+        # Status: Checking container duration (pre-check before FFmpeg)
         duration = await get_audio_duration(input_path)
         duration_str = format_duration(duration) if duration > 0 else "неизвестно"
 
-        # Check duration limit
+        # Early duration limit rejection when container metadata is present
         if duration > config.app.max_audio_duration:
             max_dur = format_duration(config.app.max_audio_duration)
             await message.answer(
@@ -200,26 +267,27 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
             )
             return
 
-        # Check balance before processing
-        balance = await db.get_balance(
-            initial_balance=config.app.assemblyai_initial_balance,
-            rate_per_hour=config.app.assemblyai_rate_per_hour,
-        )
-        est_cost = (duration / 3600) * config.app.assemblyai_rate_per_hour
-        if balance["remaining"] < est_cost:
-            await message.answer(
-                f"❌ Недостаточно баланса для обработки.\n"
-                f"💰 Баланс: ${balance['remaining']:.2f}\n"
-                f"💸 Ожидаемая стоимость: ${est_cost:.2f}\n"
-                f"Пополните баланс на AssemblyAI."
+        # Fast balance pre-check when container duration is known
+        if duration > 0:
+            pre_balance = await db.get_balance(
+                initial_balance=config.app.assemblyai_initial_balance,
+                rate_per_hour=config.app.assemblyai_rate_per_hour,
             )
-            return
+            pre_cost = (duration / 3600) * config.app.assemblyai_rate_per_hour
+            if pre_balance["remaining"] < pre_cost:
+                await message.answer(
+                    f"❌ Недостаточно баланса для обработки.\n"
+                    f"💰 Баланс: ${pre_balance['remaining']:.2f}\n"
+                    f"💸 Ожидаемая стоимость: ${pre_cost:.2f}\n"
+                    f"Пополните баланс на AssemblyAI."
+                )
+                return
 
         user = await db.get_user(message.from_user.id)
         llm_mode = user.get("llm_mode", "paid") if user else "paid"
-        
+
         # Get OpenRouter balance
-        or_balance = {"remaining": 0.0}
+        or_balance = {"remaining": 0.0, "available": False}
         if config.openrouter.api_key:
             from bot.services.formatter import get_openrouter_balance
             or_balance = await get_openrouter_balance(config.openrouter.api_key)
@@ -236,16 +304,44 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
             f"⏱ Длительность: {duration_str}"
         )
 
-        # Extract audio to WAV
-        wav_path = await extract_audio(input_path)
+        # Extract audio to WAV (bounded to max_audio_duration + 1s to stop decompression bombs)
+        wav_path = await extract_audio(
+            input_path,
+            max_duration_seconds=config.app.max_audio_duration,
+        )
 
-        # Record in database
-        transcription_id = await db.add_transcription(
+        # Verify real duration from PCM WAV size (closes ffprobe == 0 / forged header bypass)
+        wav_duration = get_wav_duration(wav_path)
+        if wav_duration > duration:
+            duration = wav_duration
+            duration_str = format_duration(duration)
+
+        if duration > config.app.max_audio_duration:
+            max_dur = format_duration(config.app.max_audio_duration)
+            await message.answer(
+                f"❌ Файл слишком длинный ({duration_str}).\n"
+                f"Максимальная длительность: {max_dur}"
+            )
+            return
+
+        # Atomically check remaining balance (including in-flight jobs) and reserve DB row
+        transcription_id, balance = await db.reserve_audio_transcription(
             user_id=message.from_user.id,
             file_name=file_name,
             file_type=file_type,
             duration_seconds=duration,
+            initial_balance=config.app.assemblyai_initial_balance,
+            rate_per_hour=config.app.assemblyai_rate_per_hour,
         )
+        if transcription_id is None:
+            est_cost = (duration / 3600) * config.app.assemblyai_rate_per_hour
+            await message.answer(
+                f"❌ Недостаточно баланса для обработки.\n"
+                f"💰 Баланс: ${balance['remaining']:.2f}\n"
+                f"💸 Ожидаемая стоимость: ${est_cost:.2f}\n"
+                f"Пополните баланс на AssemblyAI."
+            )
+            return
 
         # Status: Transcribing (with balance info)
         await message.answer(
@@ -285,13 +381,21 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
         finally:
             heartbeat_active = False
             heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
 
-        # Update database
+        # Record AssemblyAI completion and verified audio duration; post-STT errors must NOT revert this
+        effective_duration = result.audio_duration if result.audio_duration > 0 else duration
+        if effective_duration > 0 and duration <= 0:
+            duration = effective_duration
+            duration_str = format_duration(duration)
         await db.complete_transcription(
             transcription_id,
             language=result.language,
             speakers_count=result.speakers_count,
+            duration_seconds=effective_duration if effective_duration > 0 else None,
         )
+        stt_completed = True
 
         # LLM formatting (if OpenRouter key is configured)
         # Build speaker-labeled text for LLM (with emojis and timestamps)
@@ -330,7 +434,7 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
                 f"✨ Форматирую текст...\n"
                 f"📁 {safe_file_name}\n"
                 f"⏱ Длительность: {duration_str}\n"
-                f"🤖 Баланс (Текст): ${or_balance['remaining']:.2f}"
+                f"🤖 Баланс (Текст): {format_openrouter_balance(or_balance)}"
             )
             # Heartbeat for LLM formatting
             heartbeat_active = True
@@ -379,6 +483,8 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
                         await detect_task
                 heartbeat_active = False
                 heartbeat_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat_task
 
         # Format, persist canonical text BEFORE sending buttons, and deliver result
         formatted = format_transcription(
@@ -406,18 +512,22 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
             result.speakers_count,
             has_custom_names=has_custom_names,
         )
-        for i, part in enumerate(parts):
-            reply_markup = final_keyboard if i == len(parts) - 1 else None
-            await message.answer(part, reply_markup=reply_markup)
+        await send_chunked_messages(
+            message.answer,
+            parts,
+            final_reply_markup=final_keyboard,
+        )
 
         # Export to .txt for long transcriptions
         if len(plain_output) > 4000:
+            TEMP_DIR.mkdir(parents=True, exist_ok=True)
+            safe_doc_name = sanitize_filename(file_name, fallback=f"transcription_{transcription_id}")
             txt_path = str(TEMP_DIR / f"transcription_{transcription_id}_{uuid.uuid4().hex}.txt")
             try:
                 with open(txt_path, "w", encoding="utf-8") as f:
                     f.write(plain_output)
                 from aiogram.types import FSInputFile
-                doc = FSInputFile(txt_path, filename=f"{file_name}_расшифровка.txt")
+                doc = FSInputFile(txt_path, filename=f"{safe_doc_name}_расшифровка.txt")
                 await message.answer_document(
                     doc,
                     caption="📄 Полная расшифровка в текстовом файле"
@@ -434,16 +544,21 @@ async def _process_media(message: Message, input_path: str, file_name: str, file
             transcription_id,
         )
 
+    except asyncio.CancelledError:
+        if transcription_id is not None and not stt_completed:
+            with contextlib.suppress(Exception):
+                await db.fail_transcription(transcription_id)
+        raise
     except RuntimeError as e:
         logger.error("Audio processing error: %s", e)
-        if 'transcription_id' in locals():
+        if transcription_id is not None and not stt_completed:
             await db.fail_transcription(transcription_id)
         await message.answer(
             f"❌ Ошибка при обработке файла:\n{html.escape(str(e)[:200], quote=False)}"
         )
     except Exception as e:
         logger.exception("Unexpected error processing media: %s", e)
-        if 'transcription_id' in locals():
+        if transcription_id is not None and not stt_completed:
             await db.fail_transcription(transcription_id)
         await message.answer(
             "❌ Произошла непредвиденная ошибка при обработке файла.\n"
@@ -492,7 +607,7 @@ async def _handle_media_item(
         await message.answer(f"❌ Файл слишком большой. Максимум: {max_mb:.0f} МБ")
         return
 
-    size_str = format_file_size(file_size) if file_size else ""
+    size_str = f" ({format_file_size(file_size)})" if file_size else ""
     safe_file_name = html.escape(file_name, quote=False)
     type_display = {
         "voice": "Голосовое сообщение",
@@ -500,8 +615,8 @@ async def _handle_media_item(
         "video": "Видео",
         "audio": "Аудиофайл",
     }.get(file_type, f"Файл «{safe_file_name}»")
-    
-    await message.answer(f"⏳ {type_display} получено ({size_str}), обрабатываю...")
+
+    await message.answer(f"⏳ {type_display} получено{size_str}, обрабатываю...")
 
     try:
         # Determine actual suffix
@@ -516,12 +631,21 @@ async def _handle_media_item(
             }.get(file_type, "")
 
         input_path, dl_time = await _download_telegram_file(
-            message.bot, media_obj.file_id, suffix=suffix
+            message.bot,
+            media_obj.file_id,
+            suffix=suffix,
+            max_file_size=config.app.max_file_size,
         )
+        if not file_size:
+            with contextlib.suppress(OSError):
+                file_size = Path(input_path).stat().st_size
         actual_file_type = get_file_type(file_name) if file_type == "document" else file_type
-        
+
         await _process_media(message, input_path, file_name, actual_file_type, file_size, dl_time, **kwargs)
         
+    except FileTooLargeError:
+        max_mb = config.app.max_file_size / (1024 * 1024)
+        await message.answer(f"❌ Файл слишком большой. Максимум: {max_mb:.0f} МБ")
     except Exception as e:
         from bot.main import redact_bot_tokens
         logger.error(
@@ -665,7 +789,24 @@ async def _send_speaker_prompt(
         )
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
-    sent = await bot.send_message(chat_id=chat_id, text="\n".join(lines), reply_markup=keyboard)
+    try:
+        sent = await bot.send_message(chat_id=chat_id, text="\n".join(lines), reply_markup=keyboard)
+    except Exception as e:
+        logger.exception("Failed to send speaker naming prompt (step=%d): %s", step, e)
+        if await state.get_state() == SpeakerNamingStates.waiting_for_name.state:
+            current = await state.get_data()
+            if (
+                current.get("transcription_id") == transcription_id
+                and current.get("current_step") == step
+            ):
+                await state.clear()
+                with contextlib.suppress(Exception):
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text="❌ Не удалось отправить вопрос для именования спикеров. Диалог отменён — попробуйте снова.",
+                    )
+        return
+
     # Only record prompt_message_id if this dialog and step are still active
     if await state.get_state() == SpeakerNamingStates.waiting_for_name.state:
         current = await state.get_data()
@@ -735,19 +876,26 @@ async def _finalize_speaker_naming(
     )
 
     try:
-        for i, part in enumerate(parts):
-            reply_markup = keyboard if i == len(parts) - 1 else None
-            await bot.send_message(chat_id=chat_id, text=part, reply_markup=reply_markup)
+        await send_chunked_messages(
+            lambda text, reply_markup=None: bot.send_message(
+                chat_id=chat_id, text=text, reply_markup=reply_markup
+            ),
+            parts,
+            final_reply_markup=keyboard,
+        )
 
         if len(plain_updated) > 4000:
-            file_name = record.get("file_name") or f"transcription_{transcription_id}"
+            TEMP_DIR.mkdir(parents=True, exist_ok=True)
+            safe_doc_name = sanitize_filename(
+                record.get("file_name"), fallback=f"transcription_{transcription_id}"
+            )
             txt_path = str(
                 TEMP_DIR / f"transcription_{transcription_id}_named_{uuid.uuid4().hex}.txt"
             )
             try:
                 with open(txt_path, "w", encoding="utf-8") as f:
                     f.write(plain_updated)
-                doc = FSInputFile(txt_path, filename=f"{file_name}_расшифровка.txt")
+                doc = FSInputFile(txt_path, filename=f"{safe_doc_name}_расшифровка.txt")
                 await bot.send_document(
                     chat_id=chat_id,
                     document=doc,
@@ -802,7 +950,11 @@ async def handle_rename_start(callback: CallbackQuery, state: FSMContext, **kwar
         )
         return
 
-    await clear_active_naming_state(callback.bot, state)
+    # Capture old prompt coords and commit new FSM state BEFORE any Telegram keyboard-removal I/O
+    prev_state = await state.get_state()
+    prev_data = await state.get_data() if prev_state is not None else {}
+    old_prompt_chat_id = prev_data.get("prompt_chat_id")
+    old_prompt_message_id = prev_data.get("prompt_message_id")
 
     snippet_source = record.get("raw_text") or record.get("formatted_text")
     snippets: dict[str, str] = {}
@@ -829,6 +981,9 @@ async def handle_rename_start(callback: CallbackQuery, state: FSMContext, **kwar
             "prompt_message_id": None,
         }
     )
+
+    if old_prompt_chat_id is not None and old_prompt_message_id is not None:
+        await _remove_message_keyboard(callback.bot, old_prompt_chat_id, old_prompt_message_id)
 
     await callback.answer()
     await _send_speaker_prompt(
@@ -1219,8 +1374,12 @@ async def handle_action_items_callback(
         except Exception:
             pass
         status_deleted = True
-        for part in parts:
-            await callback.bot.send_message(chat_id=chat_id, text=part)
+        await send_chunked_messages(
+            lambda text, reply_markup=None: callback.bot.send_message(
+                chat_id=chat_id, text=text, reply_markup=reply_markup
+            ),
+            parts,
+        )
 
         if len(plain_output) > 4000:
             safe_doc_name = sanitize_filename(
@@ -1261,7 +1420,9 @@ async def handle_action_items_callback(
 # ─── Translation Callback Handler ───────────────────────────────────
 
 @router.callback_query(F.data.startswith("translate_"))
-async def handle_translate_callback(callback: CallbackQuery, **kwargs) -> None:
+async def handle_translate_callback(
+    callback: CallbackQuery, state: FSMContext | None = None, **kwargs
+) -> None:
     """Handle 'Translate to Russian' button click."""
     config = kwargs.get("config") or load_config()
     transcription_id = _parse_int_field(callback.data.split("_"), 1)
@@ -1303,15 +1464,24 @@ async def handle_translate_callback(callback: CallbackQuery, **kwargs) -> None:
     else:
         youtube_source_text = dialogue_text
 
-    # Send temporary status only after confirming source text exists
-    await callback.answer("⏳ Перевожу на русский...")
-    status_msg = await callback.bot.send_message(
-        chat_id=chat_id,
-        text="✨ Перевожу текст на русский...",
-    )
-    status_deleted = False
+    lock_key = (callback.from_user.id, transcription_id)
+    if lock_key in _active_translate_requests:
+        await callback.answer("⏳ Перевод уже выполняется, подождите...", show_alert=True)
+        return
+    _active_translate_requests.add(lock_key)
 
+    status_msg = None
+    status_deleted = False
     try:
+        await clear_active_naming_state(callback.bot, state)
+
+        # Send temporary status only after confirming source text exists and acquiring lock
+        await callback.answer("⏳ Перевожу на русский...")
+        status_msg = await callback.bot.send_message(
+            chat_id=chat_id,
+            text="✨ Перевожу текст на русский...",
+        )
+
         user = await db.get_user(callback.from_user.id)
         llm_mode = user.get("llm_mode", "paid") if user else "paid"
 
@@ -1324,7 +1494,12 @@ async def handle_translate_callback(callback: CallbackQuery, **kwargs) -> None:
                     dialogue_text, speaker_names, escape_html=False
                 )
             # Call LLM with translation mode
-            llm_result = await format_with_llm(dialogue_text, target_language="ru", mode=llm_mode)
+            llm_result = await format_with_llm(
+                dialogue_text,
+                language=record.get("language") or "",
+                target_language="ru",
+                mode=llm_mode,
+            )
 
         if llm_result.error:
             await status_msg.edit_text(
@@ -1348,18 +1523,25 @@ async def handle_translate_callback(callback: CallbackQuery, **kwargs) -> None:
         except Exception:
             pass
         status_deleted = True
-        for part in parts:
-            await callback.bot.send_message(chat_id=chat_id, text=part)
+        await send_chunked_messages(
+            lambda text, reply_markup=None: callback.bot.send_message(
+                chat_id=chat_id, text=text, reply_markup=reply_markup
+            ),
+            parts,
+        )
 
     except Exception as e:
         logger.exception("Translation failed: %s", e)
-        if not status_deleted:
+        if status_msg is not None and not status_deleted:
             try:
                 await status_msg.edit_text("❌ Извините, не удалось выполнить перевод.")
                 return
             except Exception:
                 pass
-        await callback.bot.send_message(
-            chat_id=chat_id,
-            text="❌ Извините, не удалось выполнить перевод.",
-        )
+        with contextlib.suppress(Exception):
+            await callback.bot.send_message(
+                chat_id=chat_id,
+                text="❌ Извините, не удалось выполнить перевод.",
+            )
+    finally:
+        _active_translate_requests.discard(lock_key)
