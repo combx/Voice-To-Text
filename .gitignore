@@ -63,3 +63,8 @@ docker-compose.override.yml
 
 # Logs
 *.log
+
+# Local AI agent docs & specs (kept locally, excluded from public Git)
+.agents/
+AGENTS.md
+work/

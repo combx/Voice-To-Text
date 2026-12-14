@@ -1,6 +1,7 @@
 .git
 .github
 .agents
+AGENTS.md
 .env
 .env.*
 !.env.example
